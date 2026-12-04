@@ -1275,12 +1275,16 @@ function toggleMarkerLayer() {
     } else {
       markerLayer.addTo(map)
     }
-    if (map.getZoom() >= PANO_DOTS_ZOOM) panoDotLayer.addTo(map)
-    void refreshPanoDots()
   } else {
     map.removeLayer(markerLayer)
     clusterLayer.clearLayers()
     removeEmptyMarkerRenderer()
+  }
+  // Pano dots are independent of markers visibility
+  if (map.getZoom() >= PANO_DOTS_ZOOM) {
+    panoDotLayer.addTo(map)
+    void refreshPanoDots()
+  } else {
     map.removeLayer(panoDotLayer)
   }
 }
@@ -2016,7 +2020,7 @@ function visiblePanoTiles() {
 function drawPanoDots() {
   if (!map || !panoDotLayer) return
   panoDotLayer.clearLayers()
-  if (map.getZoom() < PANO_DOTS_ZOOM || !markersVisible.value) return
+  if (map.getZoom() < PANO_DOTS_ZOOM) return
   for (const tile of visiblePanoTiles()) {
     for (const dot of panoDotTiles.get(panoTileKey(tile)) || []) {
       panoDotLayer.addLayer(L.circleMarker([dot.lat, dot.lng], {
@@ -2035,7 +2039,7 @@ function drawPanoDots() {
 
 function refreshPanoDots() {
   if (!map || !panoDotLayer) return
-  if (map.getZoom() < PANO_DOTS_ZOOM || !markersVisible.value) {
+  if (map.getZoom() < PANO_DOTS_ZOOM) {
     panoDotLayer.clearLayers()
     return
   }
