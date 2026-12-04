@@ -82,12 +82,28 @@ static COUNTRY_NAMES: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new()
 pub async fn update_report(marker: &Marker) -> String {
     let mut marker = marker.clone();
     let osm_country_name = resolve_address(&mut marker).await;
-    let (types, short_url, country_name) = tokio::join!(
+    let (types, short_url, country_name, is_smallcam) = tokio::join!(
         fetch_update_types(&marker),
         fetch_short_url(&marker),
-        fetch_country_name(&marker, osm_country_name.as_deref())
+        fetch_country_name(&marker, osm_country_name.as_deref()),
+        detect_smallcam(&marker)
     );
-    format_report(&marker, &types, short_url.as_deref(), &country_name)
+    format_report(
+        &marker,
+        &types,
+        short_url.as_deref(),
+        &country_name,
+        is_smallcam,
+    )
+}
+
+/// Runs the Smallcam classifier for the report tag. Only Google Gen 4 captures
+/// can be Smallcam, and an unreachable detector falls back to the country list.
+async fn detect_smallcam(marker: &Marker) -> Option<bool> {
+    if marker.generation.as_deref() != Some("Gen4") {
+        return None;
+    }
+    crate::smallcam::detect(&marker.pano_id).await
 }
 
 /// The userscript falls back to OSM when Google reports no usable country or
@@ -164,6 +180,7 @@ fn format_report(
     types: &UpdateTypes,
     short_url: Option<&str>,
     country_name: &str,
+    is_smallcam: Option<bool>,
 ) -> String {
     let country = report_country(marker);
     let mut parts = Vec::new();
@@ -203,8 +220,13 @@ fn format_report(
         }
     }
 
-    if marker.generation.as_deref() == Some("Gen4") && is_small_cam_country(country) {
-        parts.push(":smallcam:".to_string());
+    // The classifier decides for Gen 4; the country list is only a fallback for
+    // panoramas whose thumbnails could not be fetched.
+    if marker.generation.as_deref() == Some("Gen4") {
+        let smallcam = is_smallcam.unwrap_or_else(|| is_small_cam_country(country));
+        if smallcam {
+            parts.push(":smallcam:".to_string());
+        }
     }
 
     if let Some(date) = format_date(marker.image_date.as_deref()) {
@@ -381,6 +403,7 @@ fn place_description(marker: &Marker, country: &str) -> String {
     )
 }
 
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -409,6 +432,7 @@ mod tests {
                 &UpdateTypes::default(),
                 Some("https://maps.app.goo.gl/LsJJqnfP8wNmkDeg7"),
                 "Unknown",
+                Some(true),
             ),
             ":flag_xk: :newroad: :smallcam: July 2025 in Gjilan, Gjilan, Unknown \
              https://maps.app.goo.gl/LsJJqnfP8wNmkDeg7"
@@ -428,7 +452,7 @@ mod tests {
         };
 
         assert_eq!(
-            format_report(&marker, &UpdateTypes::default(), None, "India"),
+            format_report(&marker, &UpdateTypes::default(), None, "India", Some(true)),
             ":flag_in: :gen1update: :smallcam: January 2024 in , India \
              https://www.google.com/maps/@?api=1&map_action=pano&pano=abc"
         );
@@ -453,7 +477,7 @@ mod tests {
         };
 
         assert_eq!(
-            format_report(&marker, &types, None, "United States"),
+            format_report(&marker, &types, None, "United States", Some(false)),
             ":flag_us: :newyear: :newcountry: :newregion: January 2024 in California, United States \
              https://www.google.com/maps/@?api=1&map_action=pano&pano=abc"
         );
