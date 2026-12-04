@@ -265,6 +265,21 @@
                     <input type="checkbox" :checked="isGenerationChecked(item.key)" @change="setGenerationChecked(item.key, $event)" />
                     {{ item.label }}
                   </label>
+                  <!-- Smallcam filter (only for Gen 4) -->
+                  <template v-if="generationProviderKey === 'google' && isGenerationChecked('4')">
+                    <div class="row-label">Smallcam <span class="badge" style="font-weight: 500;">Beta</span></div>
+                    <label class="check" v-for="option in smallcamOptions" :key="option.value">
+                      <input
+                        type="radio"
+                        name="smallcam-mode"
+                        :value="option.value"
+                        :checked="smallcamMode === option.value"
+                        @change="setSmallcamMode(option.value)"
+                      />
+                      {{ option.label }}
+                    </label>
+                    <p class="hint" style="margin-top: 4px;">Uses an image model to detect Smallcam.<br>Accuracy: 97.6%.</p>
+                  </template>
                 </div>
               </template>
             </template>
@@ -803,6 +818,27 @@ const generationEnabled = computed({
     settings.value.findByGeneration.enabled = value
   },
 })
+
+const smallcamOptions = [
+  { value: 'all', label: 'All' },
+  { value: 'only', label: 'Only Smallcam' },
+  { value: 'none', label: 'No Smallcam' },
+]
+
+const smallcamMode = computed(() => {
+  const value = settings.value.findByGeneration?.[generationProviderKey.value]?.smallcam
+  if (value === 'only') return 'only'
+  if (value === 'none') return 'none'
+  return 'all'
+})
+
+function setSmallcamMode(value: string) {
+  if (!settings.value.findByGeneration) settings.value.findByGeneration = {}
+  if (!settings.value.findByGeneration[generationProviderKey.value]) {
+    settings.value.findByGeneration[generationProviderKey.value] = {}
+  }
+  settings.value.findByGeneration[generationProviderKey.value].smallcam = value
+}
 
 const countryMatches = computed(() => {
   const query = countryQuery.value.trim().toLowerCase()
