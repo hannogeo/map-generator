@@ -8,7 +8,7 @@ use crate::dates::{
     month_end_ms, month_start_ms, parse_flexible_ms, parse_month, parse_month_year,
 };
 use crate::geo::{accepts_curve, distance_between, random_in_range, LatLng, PolyRings};
-use crate::models::{Marker, MarkerExtra, Pano, Settings, SmallcamMode, TimeEntry};
+use crate::models::{Marker, MarkerExtra, Pano, Settings, TimeEntry};
 use crate::providers::{FetchResult, FetchStatus, PanoRequest, Providers};
 use crate::tiles::{has_blue_line_at, tile_color_matches};
 use futures::stream::{FuturesUnordered, StreamExt};
@@ -370,35 +370,7 @@ impl<'a> Filters<'a> {
         if !self.settings.generation_allowed(&generation) {
             return Some(false);
         }
-        if generation == "4" && self.measures_smallcam() {
-            // Still unknown when the thumbnails could not be fetched: keep the
-            // panorama instead of silently dropping it.
-            if let Some(is_smallcam) = crate::smallcam::cached(&pano.pano_id) {
-                match self.settings.smallcam_mode() {
-                    SmallcamMode::Only if !is_smallcam => return Some(false),
-                    SmallcamMode::None if is_smallcam => return Some(false),
-                    _ => {}
-                }
-            }
-        }
         Some(true)
-    }
-
-    /// Whether the Smallcam classifier can change the outcome for this provider.
-    /// Mirrors the conditions under which `generation_allows` is consulted, so
-    /// no thumbnails are downloaded when the gate is inactive.
-    pub fn measures_smallcam(&self) -> bool {
-        self.settings.smallcam_mode() != SmallcamMode::All
-            && GOOGLE_PROVIDERS.contains(&self.provider())
-            && self.settings.find_by_generation_enabled()
-            && ((!self.settings.reject_official && !self.check_all_dates)
-                || self.settings.select_months)
-    }
-
-    /// Whether this panorama needs the Smallcam classifier before it can be
-    /// accepted. Every Google generation except 4 is decided by metadata.
-    pub fn wants_smallcam_detection(&self, pano: &Pano) -> bool {
-        self.measures_smallcam() && camera_generation(pano, self.provider()) == "4"
     }
 
     /// Whether the panorama returned by the spatial search itself matches the
@@ -663,17 +635,6 @@ impl<'a> Filters<'a> {
                 if starts.is_empty() {
                     return Vec::new();
                 }
-            }
-        }
-
-        // The initial pano passed capture_matches; now run the Smallcam
-        // classifier if needed (Only/None mode) before committing to the walk.
-        if self.measures_smallcam() && camera_generation(&res, self.provider()) == "4" {
-            let is_smallcam = crate::smallcam::detect(&res.pano_id).await.unwrap_or(false);
-            match self.settings.smallcam_mode() {
-                SmallcamMode::Only if !is_smallcam => return Vec::new(),
-                SmallcamMode::None if is_smallcam => return Vec::new(),
-                _ => {}
             }
         }
 
@@ -1005,14 +966,6 @@ impl<'a> Filters<'a> {
                 };
                 in_flight.push(async move {
                     let pano = self.fetch_by_pano(&id).await;
-                    // Classify while the other searches are still in flight, so the
-                    // four extra thumbnail downloads overlap with them instead of
-                    // stalling the loop.
-                    if let Some(pano) = pano.as_ref() {
-                        if self.wants_smallcam_detection(pano) {
-                            crate::smallcam::warm(&pano.pano_id).await;
-                        }
-                    }
                     (id, depth, pano)
                 });
             }

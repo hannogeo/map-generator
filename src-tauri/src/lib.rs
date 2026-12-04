@@ -8,7 +8,6 @@ pub mod models;
 pub mod protobuf;
 pub mod providers;
 pub mod reports;
-pub mod smallcam;
 pub mod tiles;
 
 use commands::GenerationState;

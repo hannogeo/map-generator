@@ -1,9 +1,0 @@
-{
-  "arch": "resnet18",
-  "size": 320,
-  "mean": 0.45,
-  "std": 0.25,
-  "epochs": 12,
-  "batch": 64,
-  "lr": 0.0003
-}

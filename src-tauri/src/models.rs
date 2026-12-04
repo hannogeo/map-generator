@@ -294,7 +294,7 @@ impl Default for Settings {
             find_by_author: AuthorConfig::default(),
             find_by_generation: serde_json::json!({
         "enabled": true,
-        "google": { "1": false, "2": true, "3": true, "23": true, "4": true, "badcam": true, "smallcam": "all" },
+        "google": { "1": false, "2": true, "3": true, "23": true, "4": true, "badcam": true },
         "apple": { "bigcam": true, "smallcam": true, "backpack": true },
         "bing": { "3": true, "4": true, "5": true },
         "naver": { "1": true, "3": true, "13": true, "15": true },
@@ -418,38 +418,6 @@ impl Settings {
             .and_then(|v| v.as_bool())
             .unwrap_or(false)
     }
-
-    /// Reads `findByGeneration.<provider>.smallcam`; older settings default to "all".
-    pub fn smallcam_mode(&self) -> SmallcamMode {
-        let provider = if self.provider == "googleZoom" {
-            "google"
-        } else {
-            self.provider.as_str()
-        };
-        let value = self
-            .find_by_generation
-            .get(provider)
-            .and_then(|v| v.get("smallcam"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("all");
-        match value {
-            "only" => SmallcamMode::Only,
-            "none" => SmallcamMode::None,
-            _ => SmallcamMode::All,
-        }
-    }
-}
-
-/// How Google Gen 4 Smallcam panoramas are treated by the generation filter.
-///
-/// `All` keeps every Gen 4 capture, `Only` keeps Smallcam alone and `None`
-/// drops it. Anything other than `All` needs the image classifier.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum SmallcamMode {
-    #[default]
-    All,
-    Only,
-    None,
 }
 
 /// Event payloads.
