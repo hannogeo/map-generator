@@ -66,6 +66,9 @@ export interface Settings {
   toMonth: string
   fromYear: string
   toYear: string
+  useSecondDateRange: boolean
+  fromDate2: string
+  toDate2: string
   oneCountryAtATime: boolean
   onlyCheckBlueLines: boolean
   disableCheckBlueLine: boolean

@@ -322,6 +322,8 @@ pub struct Filters<'a> {
     pub rings: &'a PolyRings,
     from_ms: i64,
     to_ms: i64,
+    from_ms2: i64,
+    to_ms2: i64,
     from_month: u32,
     to_month: u32,
     from_year: i32,
@@ -334,12 +336,23 @@ impl<'a> Filters<'a> {
     pub fn new(settings: &'a Settings, providers: &'a Providers, rings: &'a PolyRings) -> Self {
         let from_ms = month_start_ms(&settings.from_date).unwrap_or(i64::MIN);
         let to_ms = month_end_ms(&settings.to_date).unwrap_or(i64::MAX);
+        let (from_ms2, to_ms2) = if settings.use_second_date_range {
+            (
+                month_start_ms(&settings.from_date2).unwrap_or(i64::MIN),
+                month_end_ms(&settings.to_date2).unwrap_or(i64::MAX),
+            )
+        } else {
+            // When disabled, use an impossible range so no date matches
+            (i64::MAX, i64::MIN)
+        };
         Self {
             settings,
             providers,
             rings,
             from_ms,
             to_ms,
+            from_ms2,
+            to_ms2,
             from_month: settings.from_month.parse().unwrap_or(1),
             to_month: settings.to_month.parse().unwrap_or(12),
             from_year: settings.from_year.parse().unwrap_or(2007),
@@ -377,7 +390,9 @@ impl<'a> Filters<'a> {
     /// date window and the generation filter.
     async fn capture_matches(&self, pano: &Pano) -> bool {
         if let Some(date) = pano_ms(pano) {
-            if date < self.from_ms || date > self.to_ms {
+            let in_first = date >= self.from_ms && date <= self.to_ms;
+            let in_second = date >= self.from_ms2 && date <= self.to_ms2;
+            if !in_first && !in_second {
                 return false;
             }
         }
@@ -406,8 +421,9 @@ impl<'a> Filters<'a> {
             })
             .filter_map(|entry| {
                 let date = time_entry_ms(entry)?;
-                (date > current && date >= self.from_ms && date <= self.to_ms)
-                    .then(|| entry.pano.clone())
+                let in_first = date > current && date >= self.from_ms && date <= self.to_ms;
+                let in_second = date > current && date >= self.from_ms2 && date <= self.to_ms2;
+                (in_first || in_second).then(|| entry.pano.clone())
             })
             .collect()
     }
@@ -587,7 +603,9 @@ impl<'a> Filters<'a> {
         if self.settings.random_in_timeline {
             if let Some(entries) = res.time.choose(&mut rand::thread_rng()) {
                 if let Some(date) = time_entry_ms(entries) {
-                    if date < self.from_ms || date > self.to_ms {
+                    let in_first = date >= self.from_ms && date <= self.to_ms;
+                    let in_second = date >= self.from_ms2 && date <= self.to_ms2;
+                    if !in_first && !in_second {
                         return Vec::new();
                     }
                 }
@@ -611,7 +629,9 @@ impl<'a> Filters<'a> {
                     continue;
                 }
                 if let Some(date) = time_entry_ms(entry) {
-                    if date >= self.from_ms && date <= self.to_ms {
+                    let in_first = date >= self.from_ms && date <= self.to_ms;
+                    let in_second = date >= self.from_ms2 && date <= self.to_ms2;
+                    if in_first || in_second {
                         date_within = true;
                         starts.push((entry.pano.clone(), 0));
                     }
@@ -821,7 +841,9 @@ impl<'a> Filters<'a> {
         if !self.settings.select_months {
             if !self.check_all_dates || self.settings.reject_official {
                 if let Some(date) = pano_ms(pano) {
-                    if date < self.from_ms || date > self.to_ms {
+                    let in_first = date >= self.from_ms && date <= self.to_ms;
+                    let in_second = date >= self.from_ms2 && date <= self.to_ms2;
+                    if !in_first && !in_second {
                         return false;
                     }
                 }
@@ -842,7 +864,9 @@ impl<'a> Filters<'a> {
                     continue;
                 }
                 if let Some(date) = time_entry_ms(entry) {
-                    if date >= self.from_ms && date <= self.to_ms {
+                    let in_first = date >= self.from_ms && date <= self.to_ms;
+                    let in_second = date >= self.from_ms2 && date <= self.to_ms2;
+                    if in_first || in_second {
                         return false;
                     }
                 }
@@ -872,7 +896,9 @@ impl<'a> Filters<'a> {
                     continue;
                 }
                 if let Some(date) = time_entry_ms(entry) {
-                    if date >= self.from_ms && date <= self.to_ms {
+                    let in_first = date >= self.from_ms && date <= self.to_ms;
+                    let in_second = date >= self.from_ms2 && date <= self.to_ms2;
+                    if in_first || in_second {
                         date_within = true;
                         break;
                     }

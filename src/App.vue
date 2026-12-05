@@ -278,6 +278,17 @@
               <span>To</span>
               <input type="month" v-model="settings.toDate" min="2007-01" />
             </div>
+            <label class="check"><input type="checkbox" v-model="settings.useSecondDateRange" /> Add second date range</label>
+            <div class="nested" v-if="settings.useSecondDateRange">
+              <div class="field" v-if="!settings.selectMonths">
+                <span>From</span>
+                <input type="month" v-model="settings.fromDate2" min="2007-01" />
+              </div>
+              <div class="field" v-if="!settings.selectMonths">
+                <span>To</span>
+                <input type="month" v-model="settings.toDate2" min="2007-01" />
+              </div>
+            </div>
             <label class="check" v-if="!settings.rejectOfficial"><input type="checkbox" v-model="settings.selectMonths" /> Filter by months</label>
             <div class="nested" v-if="settings.selectMonths">
               <div class="field">
