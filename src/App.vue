@@ -1060,6 +1060,7 @@ function saveBookmark() {
 }
 function applyBookmark(bookmark: SettingsBookmark) {
   settings.value = mergeSettings(clone(defaultSettings), clone(bookmark.settings))
+  syncRefsToTab()
   saveSettings(settings.value)
   persistTabs()
   status.value = `Loaded bookmark "${bookmark.name}"`
