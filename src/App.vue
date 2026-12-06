@@ -995,8 +995,8 @@ function addTab() {
     return
   }
   syncRefsToTab()
-  const tab = createTab('Custom generation', clone(defaultSettings))
-  tab.settings = clone(defaultSettings)
+  const tab = createTab('Custom generation', clone(settings.value))
+  tab.settings = clone(settings.value)
   tabs.value.push(tab)
   activeTabId.value = tab.id
   loadTabIntoRefs(tab)
@@ -1012,7 +1012,7 @@ async function closeTab(id: string) {
     try { await invoke('stop_generation', { tabId: tab.id }) } catch {}
   }
   if (tabs.value.length === 1) {
-    const fresh = createTab('Custom generation', clone(defaultSettings))
+    const fresh = createTab('Custom generation', clone(loadSettings()))
     tabs.value = [fresh]
     activeTabId.value = fresh.id
     loadTabIntoRefs(fresh)
