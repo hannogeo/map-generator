@@ -43,6 +43,7 @@ const LAND_MASK_GIVE_UP: u32 = 4_000;
 
 struct RunContext {
     app: AppHandle,
+    tab_id: String,
     settings: Arc<Settings>,
     providers: Arc<Providers>,
     /// Panorama ids already taken (globally unique across polygons).
@@ -95,6 +96,7 @@ pub(crate) fn polygon_needed(polygon: &PolygonInput) -> usize {
 
 pub async fn run(
     app: AppHandle,
+    tab_id: String,
     settings: Settings,
     polygons: Vec<PolygonInput>,
     providers: Arc<Providers>,
@@ -154,6 +156,7 @@ pub async fn run(
     let claimed = Mutex::new(seen.clone());
     let ctx = Arc::new(RunContext {
         app,
+        tab_id,
         settings,
         providers,
         seen: Mutex::new(seen),
@@ -182,7 +185,7 @@ pub async fn run(
         while running.next().await.is_some() {}
     }
 
-    let _ = ctx.app.emit("generation:finished", serde_json::json!({}));
+    let _ = ctx.app.emit("generation:finished", serde_json::json!({"tabId": ctx.tab_id}));
 }
 
 /// Runs one generator until its polygon reaches the goal, the strategy is
@@ -318,6 +321,7 @@ async fn run_one(ctx: Arc<RunContext>, poly: Arc<PolyRuntime>) {
         let _ = ctx.app.emit(
             "generation:polygon-done",
             PolygonDoneEvent {
+                tab_id: ctx.tab_id.clone(),
                 polygon_id: poly.id.clone(),
                 found,
                 needed,
@@ -422,6 +426,7 @@ async fn try_add_marker(
     let _ = ctx.app.emit(
         "generation:location",
         LocationEvent {
+            tab_id: ctx.tab_id.clone(),
             polygon_id: poly.id.clone(),
             location: marker.clone(),
         },
@@ -429,6 +434,7 @@ async fn try_add_marker(
     let _ = ctx.app.emit(
         "generation:progress",
         ProgressEvent {
+            tab_id: ctx.tab_id.clone(),
             polygon_id: poly.id.clone(),
             found: found_len,
             needed,

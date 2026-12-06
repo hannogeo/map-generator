@@ -76,14 +76,219 @@ button.icon {
 button.icon:hover:not(:disabled) { background: #2b333b; color: var(--ink); }
 button.icon.danger:hover:not(:disabled) { color: #ff9a9a; }
 
-.app-shell { position: relative; width: 100%; height: 100%; }
+.app-shell { position: relative; width: 100%; height: 100%; display: flex; flex-direction: column; overflow: hidden; }
+.workspace-main { position: relative; flex: 1 1 auto; min-height: 0; }
 #map { position: absolute; inset: 0; background: #14171b; }
 .leaflet-container { background: #14171b; font-family: inherit; }
 .leaflet-panoPointsPane-pane, .leaflet-panoPointsPane-pane * { pointer-events: none !important; }
 
+.workspace-top {
+  position: relative;
+  z-index: 1001;
+  flex: none;
+}
+.workspace-top-inner {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 6px 10px 8px;
+  background: rgba(22, 26, 31, 0.9);
+  border-bottom: 1px solid var(--border);
+  backdrop-filter: blur(10px);
+}
+.tabbar, .bookmarkbar { pointer-events: auto; }
+.tabbar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 0;
+  scrollbar-width: thin;
+}
+.tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 120px;
+  max-width: 200px;
+  height: 30px;
+  padding: 0 9px;
+  background: #1a1f25;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  color: var(--muted);
+  cursor: pointer;
+  user-select: none;
+  box-shadow: none;
+}
+.tab:hover { background: rgba(35, 42, 49, 0.92); color: var(--ink); }
+.tab.active {
+  background: #232a31;
+  color: var(--ink);
+  border-color: #4a5561;
+  position: relative;
+}
+.tab.active::after {
+  content: '';
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  bottom: -1px;
+  height: 2px;
+  background: var(--accent);
+  border-radius: 2px;
+}
+.tab-icon { width: 13px; height: 13px; flex: none; opacity: .95; }
+.tab-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  font-weight: 500;
+}
+.tab-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--good);
+  flex: none;
+  box-shadow: 0 0 0 3px rgba(87,179,126,.12);
+}
+.tab-close {
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  border-radius: 4px;
+  font-size: 14px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+}
+.tab-close:hover { background: rgba(255,255,255,.08); color: var(--ink); }
+.tab-add {
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  margin: 0;
+  border: 1px solid var(--border);
+  background: #1a1f25;
+  color: var(--muted);
+  border-radius: 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+}
+.tab-add:hover { background: #2d353e; color: var(--ink); border-color: #3a424d; }
+.tab-add svg { display: block; }
+
+.bookmarkbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 32px;
+  padding: 6px 0 0;
+  background: transparent;
+  border: 0;
+  border-top: 1px solid var(--border-soft);
+  border-radius: 0;
+  min-width: 0;
+}
+.bookmarkbar-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: .04em;
+  flex: none;
+}
+.bookmarkbar-items {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  flex: 1;
+  scrollbar-width: thin;
+}
+.bookmark {
+  height: 26px;
+  padding: 0 10px;
+  background: #1a1f25;
+  border: 1px solid var(--border-soft);
+  color: var(--ink);
+  border-radius: 999px;
+  font-size: 11px;
+  max-width: 200px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+.bookmark-icon { width: 13px; height: 13px; flex: none; }
+.bookmark-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.bookmark:hover { background: #2b333b; border-color: #3a424d; }
+.bookmark-empty {
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.bookmark-save {
+  height: 26px;
+  padding: 0 10px;
+  background: #232a31;
+  border: 1px solid var(--border);
+  color: var(--ink);
+  border-radius: 6px;
+  font-size: 11px;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.bookmark-save:hover { background: #2d353e; }
+.bookmark-save svg { display: block; }
+
+.context-menu {
+  position: fixed;
+  z-index: 2000;
+  min-width: 120px;
+  background: #161a1f;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 4px;
+  box-shadow: 0 10px 24px rgba(0,0,0,.45);
+}
+.context-menu-item {
+  width: 100%;
+  height: 28px;
+  padding: 0 10px;
+  text-align: left;
+  background: transparent;
+  border: 0;
+  border-radius: 4px;
+  color: var(--ink);
+}
+.context-menu-item:hover { background: #2b333b; }
+.context-menu-item.danger { color: #f0cdcd; }
+.context-menu-item.danger:hover { background: #4a2b2b; }
+
 .columns {
   position: absolute;
-  inset: 9px 9px 9px 9px;
+  top: 9px;
+  left: 9px;
+  right: 9px;
+  bottom: 9px;
   display: flex;
   justify-content: space-between;
   align-items: flex-start;
@@ -474,11 +679,6 @@ button.icon.danger:hover:not(:disabled) { color: #ff9a9a; }
 }
 @keyframes spin { to { transform: rotate(360deg); } }
 .update-banner {
-  position: absolute;
-  z-index: 1200;
-  top: 10px;
-  left: 50%;
-  transform: translateX(-50%);
   background: #14171b;
   color: var(--ink);
   border: 1px solid var(--border);
@@ -489,6 +689,17 @@ button.icon.danger:hover:not(:disabled) { color: #ff9a9a; }
   align-items: center;
   gap: 10px;
   box-shadow: 0 8px 22px rgba(0,0,0,.4);
+}
+.update-banner-below {
+  position: absolute;
+  top: 9px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 1200;
+  width: fit-content;
+  max-width: calc(100% - 740px);
+  min-width: 280px;
+  pointer-events: auto;
 }
 .update-banner button { background: var(--accent); border-color: var(--accent); color: #1d1007; }
 .update-progress { width: 120px; height: 6px; background: #2b3139; border-radius: 3px; overflow: hidden; }

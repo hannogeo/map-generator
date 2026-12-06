@@ -10,34 +10,32 @@ use std::sync::{Arc, Mutex};
 use std::sync::atomic::AtomicBool;
 use tauri::{AppHandle, State};
 
-pub struct GenerationState {
-    pub stop: Option<Arc<AtomicBool>>,
-    pub task: Option<tokio::task::JoinHandle<()>>,
+pub struct RunState {
+    pub stop: Arc<AtomicBool>,
+    pub task: tokio::task::JoinHandle<()>,
     /// Live goals for the current run, editable while generating.
     pub goals: Goals,
 }
 
-impl Default for GenerationState {
-    fn default() -> Self {
-        Self { stop: None, task: None, goals: Arc::new(Mutex::new(HashMap::new())) }
-    }
+#[derive(Default)]
+pub struct GenerationState {
+    pub runs: HashMap<String, RunState>,
 }
 
 #[tauri::command]
 pub async fn start_generation(
     app: AppHandle,
     state: State<'_, Mutex<GenerationState>>,
+    tab_id: String,
     settings: Settings,
     polygons: Vec<PolygonInput>,
 ) -> Result<(), String> {
-    // Stop any running generation first.
+    // Stop any running generation for this tab first.
     {
         let mut st = state.lock().unwrap();
-        if let Some(stop) = st.stop.take() {
-            stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-        if let Some(task) = st.task.take() {
-            task.abort();
+        if let Some(run) = st.runs.remove(&tab_id) {
+            run.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            run.task.abort();
         }
     }
 
@@ -53,21 +51,17 @@ pub async fn start_generation(
             .collect(),
     ));
     let stop = Arc::new(AtomicBool::new(false));
-    {
-        let mut st = state.lock().unwrap();
-        st.stop = Some(stop.clone());
-        st.goals = goals.clone();
-    }
-
+    let goals_clone = goals.clone();
+    let stop_clone = stop.clone();
     let app_clone = app.clone();
     let settings_clone = settings.clone();
     let polygons_clone = polygons.clone();
     let providers_clone = providers.clone();
-    let stop_clone = stop.clone();
-    let goals_clone = goals.clone();
+    let tab_id_clone = tab_id.clone();
     let task = tokio::spawn(async move {
         engine::run(
             app_clone,
+            tab_id_clone,
             settings_clone,
             polygons_clone,
             providers_clone,
@@ -79,7 +73,7 @@ pub async fn start_generation(
 
     {
         let mut st = state.lock().unwrap();
-        st.task = Some(task);
+        st.runs.insert(tab_id, RunState { stop, task, goals });
     }
 
     Ok(())
@@ -115,25 +109,33 @@ pub async fn fetch_pano_dots(tiles: Vec<(u32, u32)>) -> Result<Vec<PanoDotTile>,
 }
 
 #[tauri::command]
-pub fn stop_generation(state: State<'_, Mutex<GenerationState>>) -> Result<(), String> {
+pub fn stop_generation(state: State<'_, Mutex<GenerationState>>, tab_id: Option<String>) -> Result<(), String> {
     let mut st = state.lock().unwrap();
-    if let Some(stop) = st.stop.take() {
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
-    }
-    if let Some(task) = st.task.take() {
-        task.abort();
+    if let Some(tab_id) = tab_id {
+        if let Some(run) = st.runs.remove(&tab_id) {
+            run.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            run.task.abort();
+        }
+    } else {
+        let runs = std::mem::take(&mut st.runs);
+        for (_, run) in runs {
+            run.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            run.task.abort();
+        }
     }
     Ok(())
 }
 
 /// Update goals for the active run without restarting it.
 #[tauri::command]
-pub fn update_goals(state: State<'_, Mutex<GenerationState>>, goals: Vec<GoalUpdate>) -> Result<(), String> {
+pub fn update_goals(state: State<'_, Mutex<GenerationState>>, tab_id: String, goals: Vec<GoalUpdate>) -> Result<(), String> {
     let st = state.lock().unwrap();
-    let mut live = st.goals.lock().unwrap();
-    for update in goals {
-        if let Some(slot) = live.get_mut(&update.id) {
-            *slot = if update.nb_needed == 0 { 1 } else { update.nb_needed as usize };
+    if let Some(run) = st.runs.get(&tab_id) {
+        let mut live = run.goals.lock().unwrap();
+        for update in goals {
+            if let Some(slot) = live.get_mut(&update.id) {
+                *slot = if update.nb_needed == 0 { 1 } else { update.nb_needed as usize };
+            }
         }
     }
     Ok(())

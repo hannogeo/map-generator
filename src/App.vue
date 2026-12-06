@@ -1,15 +1,69 @@
 <template>
   <div class="app-shell">
-    <div id="map"></div>
+    <div class="workspace-top">
+      <div class="workspace-top-inner">
+        <div class="tabbar">
+          <div
+            v-for="tab in tabs"
+            :key="tab.id"
+            class="tab"
+            :class="{ active: tab.id === activeTabId, running: tab.running }"
+            @click="switchTab(tab.id)"
+            :title="tab.name"
+          >
+            <img class="tab-icon" src="./assets/app-icon.png" alt="" />
+            <span class="tab-name">{{ displayTabName(tab) }}</span>
+            <span v-if="tab.running" class="tab-dot" title="Generating"></span>
+            <button class="tab-close" @click.stop="closeTab(tab.id)" :title="tabs.length === 1 ? 'Reset tab' : 'Close tab'">×</button>
+          </div>
+          <button v-if="tabs.length < MAX_TABS" class="tab-add" @click="addTab" title="New tab" aria-label="New tab">
+            <svg viewBox="0 0 12 12" width="12" height="12" aria-hidden="true"><path d="M6 1v10M1 6h10" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+          </button>
+        </div>
+        <div class="bookmarkbar">
+          <span class="bookmarkbar-label">Bookmarks</span>
+          <div class="bookmarkbar-items">
+            <button
+              v-for="bookmark in bookmarks"
+              :key="bookmark.id"
+              class="bookmark"
+              @click="applyBookmark(bookmark)"
+              @contextmenu="onBookmarkContextMenu($event, bookmark)"
+              :title="bookmark.name + ' (right-click to delete)'"
+            >
+              <img class="bookmark-icon" src="./assets/app-icon.png" alt="" />
+              <span class="bookmark-name">{{ bookmark.name }}</span>
+            </button>
+            <span v-if="!bookmarks.length" class="bookmark-empty">Save current settings as a bookmark</span>
+          </div>
+          <button class="bookmark-save" @click="openBookmarkPrompt" title="Save current settings as bookmark">
+            <svg viewBox="0 0 12 12" width="11" height="11" aria-hidden="true"><path d="M6 1v10M1 6h10" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+            <span>Save</span>
+          </button>
+        </div>
+      </div>
+    </div>
 
-    <div class="columns">
+    <div class="workspace-main">
+      <div id="map"></div>
+
+      <div v-if="updateAvailable" class="update-banner update-banner-below">
+        <span>Update {{ updateVersion }} available</span>
+        <div class="update-progress" v-if="updating">
+          <div class="update-progress-bar" :style="{ width: updateProgress + '%' }"></div>
+        </div>
+        <button @click="installUpdate" :disabled="updating">{{ updating ? 'Downloading… ' + updateProgress + '%' : 'Download & restart' }}</button>
+        <span v-if="updateError" class="update-error">{{ updateError }}</span>
+      </div>
+
+      <div class="columns">
       <div class="column left">
         <div class="logo">
           <span>Map Generator</span>
           <span class="version">v{{ appVersion }}</span>
         </div>
 
-        <details class="section" open>
+        <details class="section" :open="openSections.general" @toggle="onSectionToggle('general', $event)">
           <summary>General</summary>
           <div class="body">
             <div class="field">
@@ -71,7 +125,7 @@
           </div>
         </details>
 
-        <details class="section" open>
+        <details class="section" :open="openSections.areas" @toggle="onSectionToggle('areas', $event)">
           <summary>Selected areas <span class="badge">{{ polygons.length }}</span></summary>
           <div class="body">
             <div class="search-wrap">
@@ -143,7 +197,7 @@
           </div>
         </details>
 
-        <details class="section" open>
+        <details class="section" :open="openSections.savedPolygons" @toggle="onSectionToggle('savedPolygons', $event)">
           <summary>Saved polygons <span class="badge">{{ savedPolygons.length }}</span></summary>
           <div class="body">
             <div class="search-wrap" v-if="savedPolygons.length">
@@ -171,7 +225,7 @@
           </div>
         </details>
 
-        <details class="section" open>
+        <details class="section" :open="openSections.exportAll" @toggle="onSectionToggle('exportAll', $event)">
           <summary>Export all <span class="badge">{{ markers.length }}</span></summary>
           <div class="body">
             <div class="actions">
@@ -190,7 +244,7 @@
 
       <div class="column right">
         <div class="settings-panel" :inert="running" :class="{ locked: running }">
-        <details class="section" open>
+        <details class="section" :open="openSections.generator" @toggle="onSectionToggle('generator', $event)">
           <summary>Generator settings</summary>
           <div class="body">
             <div class="field">
@@ -232,7 +286,7 @@
           </div>
         </details>
 
-        <details class="section" open>
+        <details class="section" :open="openSections.coverage" @toggle="onSectionToggle('coverage', $event)">
           <summary>Coverage settings</summary>
           <div class="body">
             <label class="check"><input type="checkbox" v-model="settings.rejectUnofficial" /> Reject unofficial</label>
@@ -325,7 +379,7 @@
           </div>
         </details>
 
-        <details class="section">
+        <details class="section" :open="openSections.mapMaking" @toggle="onSectionToggle('mapMaking', $event)">
           <summary>Map making settings</summary>
           <div class="body">
             <label class="check"><input type="checkbox" v-model="settings.searchInDescription.enabled" /> Search in panorama description</label>
@@ -407,7 +461,7 @@
         </details>
         </div>
 
-        <details class="section" open>
+        <details class="section" :open="openSections.markers" @toggle="onSectionToggle('markers', $event)">
           <summary>Markers</summary>
           <div class="body">
             <label class="check" v-if="isGoogle"><input type="checkbox" v-model="settings.markers.noBlueLine" @change="refreshMarkerVisibility" /><span class="dot" style="background:#e412d2"></span> No blue line</label>
@@ -501,6 +555,7 @@
         </div>
       </div>
     </div>
+    </div>
 
     <div v-if="savePolyOpen" class="modal-backdrop" @click="cancelSavePolygon">
       <div class="modal" @click.stop>
@@ -543,14 +598,41 @@
       </div>
     </div>
 
-    <div v-if="updateAvailable" class="update-banner">
-      <span>Update {{ updateVersion }} available</span>
-      <div class="update-progress" v-if="updating">
-        <div class="update-progress-bar" :style="{ width: updateProgress + '%' }"></div>
+    <div v-if="bookmarkNameOpen" class="modal-backdrop" @click="cancelBookmarkPrompt">
+      <div class="modal" @click.stop>
+        <div class="modal-title">Save settings bookmark</div>
+        <div class="modal-body">
+          <input v-model="bookmarkName" type="text" placeholder="Bookmark name" @keydown.enter.prevent="saveBookmark" />
+          <div v-if="bookmarkNameError" class="modal-error">{{ bookmarkNameError }}</div>
+        </div>
+        <div class="modal-actions">
+          <button @click="cancelBookmarkPrompt">Cancel</button>
+          <button class="primary" @click="saveBookmark">Save</button>
+        </div>
       </div>
-      <button @click="installUpdate" :disabled="updating">{{ updating ? 'Downloading… ' + updateProgress + '%' : 'Download & restart' }}</button>
-      <span v-if="updateError" class="update-error">{{ updateError }}</span>
     </div>
+
+    <div v-if="bookmarkDeleteOpen" class="modal-backdrop" @click="cancelDeleteBookmark">
+      <div class="modal" @click.stop>
+        <div class="modal-title">Delete bookmark?</div>
+        <div class="modal-body">This removes <strong>{{ bookmarkToDelete?.name }}</strong> from your saved settings bookmarks.</div>
+        <div class="modal-actions">
+          <button @click="cancelDeleteBookmark">Cancel</button>
+          <button class="danger" @click="confirmDeleteBookmark">Delete</button>
+        </div>
+      </div>
+    </div>
+
+    <div
+      v-if="bookmarkMenu"
+      class="context-menu"
+      :style="{ left: bookmarkMenu.x + 'px', top: bookmarkMenu.y + 'px' }"
+      @click.stop
+    >
+      <button class="context-menu-item danger" @click="(() => { const b = bookmarks.find(x => x.id === bookmarkMenu!.id); if (b) askDeleteBookmark(b) })()">Delete</button>
+    </div>
+
+
   </div>
 </template>
 
@@ -573,7 +655,7 @@ import {
   requestPermission as requestNotificationPermission,
 } from '@tauri-apps/plugin-notification'
 import type { Marker, PanoDotTile, Polygon, Settings } from './types'
-import { loadSettings, saveSettings } from './settings'
+import { loadSettings, saveSettings, mergeSettings, defaultSettings } from './settings'
 import {
   COLOR_SCHEMES,
   GOOGLE_LABELS,
@@ -597,6 +679,51 @@ import {
 } from './google-themes'
 
 type MarkerRecord = Marker & { polygonId?: string; areaName?: string }
+
+interface WorkspaceTab {
+  id: string
+  name: string
+  settings: Settings
+  polygons: Polygon[]
+  markers: MarkerRecord[]
+  orphanMarkers: MarkerRecord[]
+  running: boolean
+  stopping: boolean
+  status: string
+  runElapsed: number
+  runStartedAt: number
+}
+
+interface SettingsBookmark {
+  id: string
+  name: string
+  settings: Settings
+}
+
+const TABS_KEY = 'mg:tabs'
+const ACTIVE_TAB_KEY = 'mg:active-tab'
+const BOOKMARKS_KEY = 'mg:settings-bookmarks'
+const MAX_TABS = 5
+
+function clone<T>(v: T): T {
+  return JSON.parse(JSON.stringify(v))
+}
+
+function createTab(name = 'Custom generation', baseSettings?: Settings): WorkspaceTab {
+  return {
+    id: (crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).slice(2)),
+    name,
+    settings: clone(baseSettings ?? loadSettings()),
+    polygons: [],
+    markers: [],
+    orphanMarkers: [],
+    running: false,
+    stopping: false,
+    status: 'Ready',
+    runElapsed: 0,
+    runStartedAt: 0,
+  }
+}
 
 function selectOptions<T extends SelectValue>(options: SelectOption<T>[]): SelectOption<T>[] {
   return options
@@ -669,7 +796,11 @@ const providerOptions = computed(() => selectOptions(
   providers.map(provider => ({ value: provider, label: providerLabel(provider) })),
 ))
 
-const settings = ref<Settings>(loadSettings())
+const tabs = ref<WorkspaceTab[]>([createTab('Custom generation')])
+const activeTabId = ref(tabs.value[0].id)
+const activeTab = computed(() => tabs.value.find(t => t.id === activeTabId.value) || tabs.value[0])
+
+const settings = ref<Settings>(clone(tabs.value[0].settings))
 const polygons = ref<Polygon[]>([])
 const markers = ref<MarkerRecord[]>([])
 /** Locations kept after their area was removed; still exported and shown on the map. */
@@ -684,9 +815,273 @@ const CLEAN_EXIT_KEY = 'mg:clean-exit'
 const POLYGONS_KEY = 'mg:polygons'
 const SAVED_POLYGONS_KEY = 'mg:saved-polygons'
 const ORPHAN_LOCATIONS_KEY = 'mg:locations'
+const TABS_STORE_KEY = TABS_KEY
 let runStartedAt = 0
 let elapsedTimer: number | undefined
 const status = ref('Ready')
+
+const bookmarks = ref<SettingsBookmark[]>([])
+const bookmarkNameOpen = ref(false)
+const bookmarkName = ref('')
+const bookmarkNameError = ref('')
+const bookmarkDeleteOpen = ref(false)
+const bookmarkToDelete = ref<SettingsBookmark | null>(null)
+const bookmarkMenu = ref<{ id: string; x: number; y: number } | null>(null)
+
+function syncRefsToTab(tab: WorkspaceTab = activeTab.value) {
+  tab.settings = clone(settings.value)
+  tab.polygons = clone(polygons.value)
+  tab.markers = clone(markers.value)
+  tab.orphanMarkers = clone(orphanMarkers.value)
+  tab.running = running.value
+  tab.stopping = stopping.value
+  tab.status = status.value
+  tab.runElapsed = runElapsed.value
+  tab.runStartedAt = runStartedAt
+}
+
+function loadTabIntoRefs(tab: WorkspaceTab) {
+  settings.value = clone(tab.settings)
+  polygons.value = clone(tab.polygons)
+  markers.value = clone(tab.markers)
+  orphanMarkers.value = clone(tab.orphanMarkers)
+  running.value = tab.running
+  stopping.value = tab.stopping
+  status.value = tab.status
+  runElapsed.value = tab.runElapsed
+  runStartedAt = tab.runStartedAt
+}
+
+function persistTabs() {
+  try {
+    syncRefsToTab()
+    localStorage.setItem(TABS_STORE_KEY, JSON.stringify(tabs.value))
+    localStorage.setItem(ACTIVE_TAB_KEY, activeTabId.value)
+  } catch {}
+}
+
+function loadTabsFromStorage(): boolean {
+  try {
+    const raw = localStorage.getItem(TABS_STORE_KEY)
+    if (!raw) return false
+    const parsed = JSON.parse(raw)
+    if (!Array.isArray(parsed) || !parsed.length) return false
+    const loaded: WorkspaceTab[] = parsed.slice(0, MAX_TABS).map((t: any, i: number) => ({
+      id: String(t.id || (crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).slice(2))),
+      name: String(t.name || (i === 0 ? 'Custom generation' : `Tab ${i + 1}`)),
+      settings: mergeSettings(clone(defaultSettings), t.settings || loadSettings()),
+      polygons: Array.isArray(t.polygons) ? t.polygons : [],
+      markers: Array.isArray(t.markers) ? t.markers : [],
+      orphanMarkers: Array.isArray(t.orphanMarkers) ? t.orphanMarkers : [],
+      running: false,
+      stopping: false,
+      status: 'Ready',
+      runElapsed: 0,
+      runStartedAt: 0,
+    }))
+    tabs.value = loaded
+    const savedActive = localStorage.getItem(ACTIVE_TAB_KEY)
+    activeTabId.value = loaded.find(t => t.id === savedActive)?.id || loaded[0].id
+    loadTabIntoRefs(activeTab.value)
+    return true
+  } catch {
+    return false
+  }
+}
+
+function loadBookmarks() {
+  try {
+    const raw = localStorage.getItem(BOOKMARKS_KEY)
+    if (!raw) return
+    const parsed = JSON.parse(raw)
+    if (Array.isArray(parsed)) {
+      bookmarks.value = parsed.map((b: any) => ({
+        id: String(b.id || Math.random().toString(36).slice(2)),
+        name: String(b.name || 'Bookmark'),
+        settings: mergeSettings(clone(defaultSettings), b.settings || {}),
+      }))
+    }
+  } catch {}
+}
+
+function persistBookmarks() {
+  try { localStorage.setItem(BOOKMARKS_KEY, JSON.stringify(bookmarks.value)) } catch {}
+}
+
+const SECTIONS_KEY = 'mg:open-sections'
+const sectionDefaults: Record<string, boolean> = {
+  general: true,
+  areas: true,
+  savedPolygons: true,
+  exportAll: true,
+  generator: true,
+  coverage: true,
+  mapMaking: false,
+  markers: true,
+}
+function readOpenSections(): Record<string, boolean> {
+  try {
+    const raw = localStorage.getItem(SECTIONS_KEY)
+    if (raw) {
+      const parsed = JSON.parse(raw)
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return { ...sectionDefaults, ...parsed }
+      }
+    }
+  } catch {}
+  return { ...sectionDefaults }
+}
+const openSections = ref<Record<string, boolean>>(readOpenSections())
+function onSectionToggle(key: string, event: Event) {
+  const target = event.target as HTMLDetailsElement | null
+  if (!target) return
+  openSections.value[key] = target.open
+  try { localStorage.setItem(SECTIONS_KEY, JSON.stringify(openSections.value)) } catch {}
+}
+
+function clearMapVisuals() {
+  seenMarkers.clear()
+  markerLayers.length = 0
+  markerLayer.clearLayers()
+  clusterLayer.clearLayers()
+  removeEmptyMarkerRenderer()
+  customLayer.clearLayers()
+  drawMarkers.value.forEach(m => { try { map.removeLayer(m as any) } catch {} })
+  drawMarkers.value = []
+  drawPoints.value = []
+  if (drawLine.value) { try { map.removeLayer(drawLine.value as any) } catch {}; drawLine.value = null }
+  if (drawPreviewLine.value) { try { map.removeLayer(drawPreviewLine.value as any) } catch {}; drawPreviewLine.value = null }
+  if (editing.value) cancelEdit(false)
+  refreshCountryStyles()
+}
+
+function rebuildMapForActiveTab() {
+  clearMapVisuals()
+  for (const polygon of polygons.value) {
+    if (!polygon.id?.startsWith('country-')) addCustomLayer(polygon)
+  }
+  for (const marker of markers.value) {
+    seenMarkers.add(`${marker.panoId ?? ''}|${marker.source ?? ''}`)
+    addMarkerToMap(marker)
+  }
+  refreshCountryStyles()
+  setBase(settings.value.mapTheme || 'default')
+  applyCoverage()
+  if (settings.value.markers.cluster) rebuildClusters()
+  else refreshMarkerVisibility()
+}
+
+function switchTab(id: string) {
+  if (id === activeTabId.value) return
+  const target = tabs.value.find(t => t.id === id)
+  if (!target) return
+  if (drawing.value) cancelDrawing()
+  if (editing.value) cancelEdit(false)
+  stopElapsedTimer()
+  syncRefsToTab()
+  activeTabId.value = id
+  loadTabIntoRefs(target)
+  rebuildMapForActiveTab()
+  if (target.running && !target.stopping) {
+    runStartedAt = target.runStartedAt || (performance.now() - (target.runElapsed || 0) * 1000)
+    startElapsedTimer()
+  }
+  persistTabs()
+}
+
+function addTab() {
+  if (tabs.value.length >= MAX_TABS) {
+    status.value = `Maximum ${MAX_TABS} tabs`
+    return
+  }
+  syncRefsToTab()
+  const tab = createTab('Custom generation', clone(defaultSettings))
+  tab.settings = clone(defaultSettings)
+  tabs.value.push(tab)
+  activeTabId.value = tab.id
+  loadTabIntoRefs(tab)
+  rebuildMapForActiveTab()
+  persistTabs()
+}
+
+async function closeTab(id: string) {
+  const idx = tabs.value.findIndex(t => t.id === id)
+  if (idx < 0) return
+  const tab = tabs.value[idx]
+  if (tab.running) {
+    try { await invoke('stop_generation', { tabId: tab.id }) } catch {}
+  }
+  if (tabs.value.length === 1) {
+    const fresh = createTab('Custom generation', clone(defaultSettings))
+    tabs.value = [fresh]
+    activeTabId.value = fresh.id
+    loadTabIntoRefs(fresh)
+    rebuildMapForActiveTab()
+    persistTabs()
+    return
+  }
+  const wasActive = id === activeTabId.value
+  tabs.value.splice(idx, 1)
+  if (wasActive) {
+    const next = tabs.value[Math.max(0, idx - 1)]
+    activeTabId.value = next.id
+    loadTabIntoRefs(next)
+    rebuildMapForActiveTab()
+  }
+  persistTabs()
+}
+
+function normalizedSettings(v: Settings) {
+  return JSON.stringify(mergeSettings(clone(defaultSettings), clone(v)))
+}
+function matchingBookmarkName(settingsValue: Settings): string | null {
+  const n = normalizedSettings(settingsValue)
+  const match = bookmarks.value.find(b => normalizedSettings(b.settings) === n)
+  return match ? match.name : null
+}
+function displayTabName(tab: WorkspaceTab): string {
+  const settingsValue = tab.id === activeTabId.value ? settings.value : tab.settings
+  return matchingBookmarkName(settingsValue) || tab.name || 'Custom generation'
+}
+
+function openBookmarkPrompt() {
+  bookmarkName.value = ''
+  bookmarkNameError.value = ''
+  bookmarkNameOpen.value = true
+}
+function cancelBookmarkPrompt() { bookmarkNameOpen.value = false; bookmarkNameError.value = '' }
+function saveBookmark() {
+  const name = bookmarkName.value.trim()
+  if (!name) { bookmarkNameError.value = 'Name is required'; return }
+  bookmarks.value.push({ id: (crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).slice(2)), name, settings: clone(settings.value) })
+  persistBookmarks()
+  bookmarkNameOpen.value = false
+  status.value = `Saved bookmark "${name}"`
+}
+function applyBookmark(bookmark: SettingsBookmark) {
+  settings.value = mergeSettings(clone(defaultSettings), clone(bookmark.settings))
+  saveSettings(settings.value)
+  persistTabs()
+  status.value = `Loaded bookmark "${bookmark.name}"`
+}
+function onBookmarkContextMenu(event: MouseEvent, bookmark: SettingsBookmark) {
+  event.preventDefault()
+  bookmarkMenu.value = { id: bookmark.id, x: event.clientX, y: event.clientY }
+}
+function closeBookmarkMenu() { bookmarkMenu.value = null }
+function askDeleteBookmark(bookmark: SettingsBookmark) {
+  bookmarkMenu.value = null
+  bookmarkToDelete.value = bookmark
+  bookmarkDeleteOpen.value = true
+}
+function cancelDeleteBookmark() { bookmarkDeleteOpen.value = false; bookmarkToDelete.value = null }
+function confirmDeleteBookmark() {
+  if (!bookmarkToDelete.value) return
+  bookmarks.value = bookmarks.value.filter(b => b.id !== bookmarkToDelete.value!.id)
+  persistBookmarks()
+  bookmarkDeleteOpen.value = false
+  bookmarkToDelete.value = null
+}
 const drawing = ref(false)
 // Leaflet layers must stay raw: Vue's deep proxies break their internal
 // identity checks and they stop following zoom/pan.
@@ -831,7 +1226,7 @@ const countryMatches = computed(() => {
     .slice(0, 14)
 })
 
-watch(settings, value => saveSettings(value), { deep: true })
+watch(settings, value => { saveSettings(value); persistTabs() }, { deep: true })
 watch(() => settings.value.markers.cluster, enabled => {
   if (!map || !clusterLayer) return
   cancelClusterRebuild()
@@ -942,60 +1337,108 @@ onMounted(async () => {
 
   await loadCountries()
   loadSavedPolygonsLibrary()
+  loadBookmarks()
+  let restoredTabs = false
   if (refreshed || !cleanExit) {
     // A refresh or an unclean exit (task manager kill/crash) must not restore
     // a run that can no longer be controlled.
     try {
       localStorage.removeItem(POLYGONS_KEY)
       localStorage.removeItem(ORPHAN_LOCATIONS_KEY)
+      localStorage.removeItem(TABS_STORE_KEY)
+      localStorage.removeItem(ACTIVE_TAB_KEY)
     } catch {}
   } else {
-    await loadSavedPolygons()
-    loadOrphanMarkers()
+    restoredTabs = loadTabsFromStorage()
+    if (!restoredTabs) {
+      // legacy migration: load old single-workspace state into first tab
+      await loadSavedPolygons()
+      loadOrphanMarkers()
+      syncRefsToTab()
+      persistTabs()
+    } else {
+      rebuildMapForActiveTab()
+    }
+  }
+
+  function tabById(id: string | undefined) {
+    return tabs.value.find(t => t.id === id)
   }
 
   unlisteners.push(await listen('generation:location', (event: any) => {
     const payload = event.payload
-    // Drop events that arrive after a stop has been requested.
-    if (stopping.value) return
-    const polygon = polygons.value.find(p => p.id === payload.polygonId)
-    // Late events from a stopped or reset run are dropped: the polygon is gone.
+    const tab = tabById(payload.tabId)
+    if (!tab) return
+    if (tab.stopping) return
+    const isActive = tab.id === activeTabId.value
+    const tPolygons = isActive ? polygons.value : tab.polygons
+    const tMarkers = isActive ? markers.value : tab.markers
+    const tSeen = isActive ? seenMarkers : new Set(tMarkers.map((m: any) => `${m.panoId ?? ''}|${m.source ?? ''}`))
+    const polygon = tPolygons.find((p: Polygon) => p.id === payload.polygonId)
     if (!polygon) return
     const marker = payload.location as MarkerRecord
     const key = `${marker.panoId ?? ''}|${marker.source ?? ''}`
-    if (seenMarkers.has(key)) return
-    seenMarkers.add(key)
+    if ((isActive ? seenMarkers.has(key) : tSeen.has(key))) return
+    if (isActive) seenMarkers.add(key)
     marker.polygonId = payload.polygonId
     marker.areaName = polygon.name
-    markers.value.push(marker)
-    addMarkerToMap(marker)
+    tMarkers.push(marker)
     polygon.found.push(marker)
-    setProgressStatus(`${polygon.name}: ${polygon.found.length}/${polygon.nbNeeded}`)
-    // Persistence is coalesced and deferred to avoid serialising on every pin.
-    persistPolygons()
+    if (isActive) {
+      addMarkerToMap(marker)
+      setProgressStatus(`${polygon.name}: ${polygon.found.length}/${polygon.nbNeeded}`)
+      persistPolygons()
+    } else {
+      tab.status = `${polygon.name}: ${polygon.found.length}/${polygon.nbNeeded}`
+      persistTabs()
+    }
   }))
   unlisteners.push(await listen('generation:progress', (event: any) => {
     const payload = event.payload
-    const polygon = polygons.value.find(p => p.id === payload.polygonId)
-    if (polygon) setProgressStatus(`${polygon.name}: ${payload.found}/${payload.needed ?? polygon.nbNeeded}`)
+    const tab = tabById(payload.tabId)
+    if (!tab) return
+    const isActive = tab.id === activeTabId.value
+    const tPolygons = isActive ? polygons.value : tab.polygons
+    const polygon = tPolygons.find((p: Polygon) => p.id === payload.polygonId)
+    const msg = polygon ? `${polygon.name}: ${payload.found}/${payload.needed ?? polygon.nbNeeded}` : tab.status
+    if (isActive) setProgressStatus(msg)
+    else tab.status = msg
   }))
   unlisteners.push(await listen('generation:polygon-done', (event: any) => {
-    const polygon = polygons.value.find(p => p.id === event.payload.polygonId)
-    if (polygon) status.value = `${polygon.name} complete`
-    persistPolygons()
+    const payload = event.payload
+    const tab = tabById(payload.tabId)
+    if (!tab) return
+    const isActive = tab.id === activeTabId.value
+    const tPolygons = isActive ? polygons.value : tab.polygons
+    const polygon = tPolygons.find((p: Polygon) => p.id === payload.polygonId)
+    const msg = polygon ? `${polygon.name} complete` : 'Polygon complete'
+    if (isActive) { status.value = msg; persistPolygons() }
+    else { tab.status = msg; persistTabs() }
   }))
-  unlisteners.push(await listen('generation:finished', () => {
-    // A run that was still going when the page was refreshed is stopped on
-    // load; ignore the tail of that run.
-    if (!running.value) return
-    stopElapsedTimer()
-    running.value = false
-    stopping.value = false
-    status.value = `Finished · ${locationCount(markers.value.length)}`
-    persistPolygons()
+  unlisteners.push(await listen('generation:finished', (event: any) => {
+    const payload = event.payload || {}
+    const tab = tabById(payload.tabId)
+    if (!tab) return
+    const isActive = tab.id === activeTabId.value
+    if (isActive) {
+      if (!running.value) return
+      stopElapsedTimer()
+      running.value = false
+      stopping.value = false
+      status.value = `Finished · ${locationCount(markers.value.length)}`
+      persistPolygons()
+      persistTabs()
+    } else {
+      if (!tab.running) return
+      tab.running = false
+      tab.stopping = false
+      tab.status = `Finished · ${locationCount(tab.markers.length)}`
+      persistTabs()
+    }
   }))
 
   window.addEventListener('beforeunload', endSession)
+  window.addEventListener('click', closeBookmarkMenu)
   window.addEventListener('keydown', onKeyDown)
 
   // Closing the app works like Reset: locations and selected countries are
@@ -1005,8 +1448,15 @@ onMounted(async () => {
     unlistenClose = await appWindow.onCloseRequested(async event => {
       event.preventDefault()
       try {
-        if (running.value) await stop()
+        for (const tab of tabs.value) {
+          if (tab.running) {
+            try { await invoke('stop_generation', { tabId: tab.id }) } catch {}
+          }
+        }
+        syncRefsToTab()
         clearGenerationState()
+        for (const tab of tabs.value) { tab.polygons = []; tab.markers = []; tab.orphanMarkers = []; tab.running = false; tab.stopping = false; tab.status = 'Ready'; tab.runElapsed = 0; tab.runStartedAt = 0 }
+        persistTabs()
         markCleanExit()
       } finally {
         await appWindow.destroy()
@@ -1032,6 +1482,7 @@ onBeforeUnmount(() => {
   stopElapsedTimer()
   cancelClusterRebuild()
   window.removeEventListener('beforeunload', endSession)
+  window.removeEventListener('click', closeBookmarkMenu)
   window.removeEventListener('keydown', onKeyDown)
   if (unlistenClose) unlistenClose()
   unlisteners.forEach(unlisten => unlisten())
@@ -1045,11 +1496,14 @@ onBeforeUnmount(() => {
  * dropped, settings are kept.
  */
 function endSession() {
-  void invoke('stop_generation').catch(() => {})
+  for (const tab of tabs.value) {
+    if (tab.running) void invoke('stop_generation', { tabId: tab.id }).catch(() => {})
+  }
   try {
-    // Writes the empty polygon list to localStorage, so the reloaded page does
-    // not restore the run that was just discarded.
     if (map) clearGenerationState()
+    for (const tab of tabs.value) { tab.polygons = []; tab.markers = []; tab.orphanMarkers = []; tab.running = false; tab.stopping = false; tab.status = 'Ready'; tab.runElapsed = 0; tab.runStartedAt = 0 }
+    syncRefsToTab()
+    persistTabs()
     markCleanExit()
   } catch (error) {
     console.warn('clear on unload failed', error)
@@ -1098,6 +1552,7 @@ function writePolygons() {
   try {
     localStorage.setItem(ORPHAN_LOCATIONS_KEY, JSON.stringify(orphanMarkers.value))
   } catch {}
+  persistTabs()
 }
 
 /** Locations from removed areas survive reloads even without their polygon. */
@@ -1241,7 +1696,12 @@ function setBase(name: string) {
   activeBase = roadmapLayer(name)
   activeLabels = labelsLayer(name)
   activeBase.addTo(map)
-  if (coverageLayer) coverageLayer.addTo(map)
+  if (coverageLayer) {
+    // Re-add so the coverage overlay stays above the base tiles; the base
+    // layer was just re-created and would otherwise cover it.
+    map.removeLayer(coverageLayer)
+    coverageLayer.addTo(map)
+  }
   if (activeLabels) activeLabels.addTo(map)
   settings.value.mapTheme = name
 }
@@ -2188,27 +2648,38 @@ async function start() {
   }))
   try {
     await invoke('start_generation', {
+      tabId: activeTabId.value,
       settings: settings.value,
       polygons: polygonInput,
     })
     startElapsedTimer()
+    persistTabs()
   } catch (error) {
     running.value = false
     status.value = `Start failed: ${String(error)}`
   }
 }
 
-async function stop() {
-  stopping.value = true
+async function stop(tabId = activeTabId.value) {
+  const tab = tabs.value.find(t => t.id === tabId)
+  if (tabId === activeTabId.value) stopping.value = true
+  else if (tab) tab.stopping = true
   try {
-    await invoke('stop_generation')
+    await invoke('stop_generation', { tabId })
   } catch (error) {
     console.warn('stop failed', error)
   }
-  stopElapsedTimer()
-  running.value = false
-  stopping.value = false
-  status.value = 'Stopped'
+  if (tabId === activeTabId.value) {
+    stopElapsedTimer()
+    running.value = false
+    stopping.value = false
+    status.value = 'Stopped'
+  } else if (tab) {
+    tab.running = false
+    tab.stopping = false
+    tab.status = 'Stopped'
+  }
+  persistTabs()
 }
 
 const confirmOpen = ref(false)

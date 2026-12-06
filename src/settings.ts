@@ -92,7 +92,7 @@ export function loadSettings(): Settings {
  * Recursive merge so settings saved by older builds keep new nested defaults
  * and can never leave a nested object half-populated.
  */
-function mergeSettings(base: any, saved: any): any {
+export function mergeSettings(base: any, saved: any): any {
   if (Array.isArray(base)) {
     return Array.isArray(saved) ? saved : base
   }
