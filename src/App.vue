@@ -28,8 +28,10 @@
               :key="bookmark.id"
               class="bookmark"
               @click="applyBookmark(bookmark)"
+              @mousedown.middle.prevent
+              @auxclick="onBookmarkAuxClick($event, bookmark)"
               @contextmenu="onBookmarkContextMenu($event, bookmark)"
-              :title="bookmark.name + ' (right-click to delete)'"
+              :title="bookmark.name + ' (middle-click opens a new tab, right-click to delete)'"
             >
               <img class="bookmark-icon" src="./assets/app-icon.png" alt="" />
               <span class="bookmark-name">{{ bookmark.name }}</span>
@@ -1065,6 +1067,29 @@ function applyBookmark(bookmark: SettingsBookmark) {
   persistTabs()
   status.value = `Loaded bookmark "${bookmark.name}"`
 }
+/** Middle-click opens the bookmark's settings in a separate tab. */
+function openBookmarkInNewTab(bookmark: SettingsBookmark) {
+  if (tabs.value.length >= MAX_TABS) {
+    status.value = `Maximum ${MAX_TABS} tabs`
+    return
+  }
+  const settingsForTab = mergeSettings(clone(defaultSettings), clone(bookmark.settings))
+  syncRefsToTab()
+  const tab = createTab(bookmark.name, settingsForTab)
+  tabs.value.push(tab)
+  activeTabId.value = tab.id
+  loadTabIntoRefs(tab)
+  rebuildMapForActiveTab()
+  persistTabs()
+  status.value = `Opened "${bookmark.name}" in a new tab`
+}
+
+function onBookmarkAuxClick(event: MouseEvent, bookmark: SettingsBookmark) {
+  if (event.button !== 1) return
+  event.preventDefault()
+  openBookmarkInNewTab(bookmark)
+}
+
 function onBookmarkContextMenu(event: MouseEvent, bookmark: SettingsBookmark) {
   event.preventDefault()
   bookmarkMenu.value = { id: bookmark.id, x: event.clientX, y: event.clientY }
@@ -2293,6 +2318,11 @@ function removeEmptyMarkerRenderer() {
   if (drawing.value || editing.value || drawMarkers.value.length) return
   if (markerLayer.getLayers().length === 0 && map.hasLayer(markerRenderer)) {
     map.removeLayer(markerRenderer)
+    // Leaflet cancels the pending canvas frame when the renderer leaves the map
+    // but keeps its request id, so later redraw requests are skipped and a fresh
+    // canvas stays blank until the next zoom. Drop the id so markers added right
+    // after (tab switch, cluster toggle) are painted immediately.
+    ;(markerRenderer as any)._redrawRequest = null
   }
 }
 
