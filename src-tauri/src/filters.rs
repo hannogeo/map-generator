@@ -7,7 +7,7 @@
 use crate::dates::{
     month_end_ms, month_start_ms, parse_flexible_ms, parse_month, parse_month_year,
 };
-use crate::geo::{accepts_curve, distance_between, random_in_range, LatLng, PolyRings};
+use crate::geo::{accepts_curve, random_in_range, LatLng, PolyRings};
 use crate::models::{Marker, MarkerExtra, Pano, Settings, TimeEntry};
 use crate::providers::{FetchResult, FetchStatus, PanoRequest, Providers};
 use crate::tiles::{has_blue_line_at, tile_color_matches};
@@ -466,10 +466,9 @@ impl<'a> Filters<'a> {
         &self,
         lat: f64,
         lng: f64,
-        found: &[LatLng],
         claimed: &Mutex<HashSet<String>>,
         on_candidate: F,
-    ) -> Vec<Pano>
+    )
     where
         F: FnMut(Pano) -> Fut,
         Fut: Future<Output = bool>,
@@ -491,11 +490,11 @@ impl<'a> Filters<'a> {
                 status: FetchStatus::Ok,
                 pano: Some(pano),
             } => pano,
-            _ => return Vec::new(),
+            _ => return,
         };
 
         if !search_in_description(&res, self.settings) {
-            return Vec::new();
+            return;
         }
 
         if self.settings.reject_unofficial && !self.settings.reject_official {
@@ -503,17 +502,17 @@ impl<'a> Filters<'a> {
                 && !self.settings.reject_description
                 && !res.has_any_description()
             {
-                return Vec::new();
+                return;
             }
             if self.settings.reject_description {
                 if self.provider() == "apple" {
                     // The reference compares Apple's fixed description to
                     // "backpack"; the meaningful signal is the service field.
                     if res.service.as_deref() != Some("backpack") {
-                        return Vec::new();
+                        return;
                     }
                 } else if res.has_any_description() {
-                    return Vec::new();
+                    return;
                 }
             }
             if self.provider() == "yandex"
@@ -523,7 +522,7 @@ impl<'a> Filters<'a> {
                     .map(|value| value.contains("Yandex"))
                     .unwrap_or(false)
             {
-                return Vec::new();
+                return;
             }
             if self.settings.ignore_badcam
                 && self.provider().contains("google")
@@ -534,7 +533,7 @@ impl<'a> Filters<'a> {
             {
                 match self.non_badcam(&res.pano_id).await {
                     Some(replacement) => res = replacement,
-                    None => return Vec::new(),
+                    None => return,
                 }
             }
         }
@@ -552,48 +551,41 @@ impl<'a> Filters<'a> {
             let official_author = author.contains("Google");
             if !(!self.settings.reject_official && official_author) {
                 match self.settings.find_by_author.filter_type.as_str() {
-                    "exclude" if author_match => return Vec::new(),
-                    "include" if !author_match => return Vec::new(),
+                    "exclude" if author_match => return,
+                    "include" if !author_match => return,
                     _ => {}
                 }
             }
         }
 
-        if self.settings.find_regions {
-            let limit = self.settings.region_radius * 1000.0;
-            let point = LatLng::new(lat, lng);
-            if found.iter().any(|other| distance_between(*other, point) < limit) {
-                return Vec::new();
-            }
-        }
-
         if self.settings.reject_official {
             if is_official(&res.pano_id, self.provider()) {
-                return Vec::new();
+                return;
             }
             if self.settings.find_photospheres && !res.is_photosphere() {
-                return Vec::new();
+                return;
             }
             if self.settings.find_drones && !res.is_drone() {
-                return Vec::new();
+                return;
             }
         }
 
         if self.settings.find_night_coverage && self.provider() == "tencent" {
             let Some(night) = res.short_description.clone() else {
-                return Vec::new();
+                return;
             };
             let mut starts = vec![(night, 0)];
             self.expand_claimed_root(&res, lat, lng, claimed, &mut starts)
                 .await;
-            return self.collect(starts, claimed, on_candidate).await;
+            self.collect_streaming(starts, claimed, on_candidate).await;
+            return;
         }
 
         if self.settings.filter_by_minutes.enabled && !self.provider().contains("google") {
             if let Some(minutes) = self.pano_minutes(&res) {
                 let [min, max] = self.settings.filter_by_minutes.range;
                 if minutes < min || minutes > max {
-                    return Vec::new();
+                    return;
                 }
             }
         }
@@ -606,7 +598,7 @@ impl<'a> Filters<'a> {
                     let in_first = date >= self.from_ms && date <= self.to_ms;
                     let in_second = date >= self.from_ms2 && date <= self.to_ms2;
                     if !in_first && !in_second {
-                        return Vec::new();
+                        return;
                     }
                 }
                 starts.push((entries.pano.clone(), 0));
@@ -619,7 +611,7 @@ impl<'a> Filters<'a> {
             && !self.settings.random_in_timeline
         {
             if res.time.is_empty() {
-                return Vec::new();
+                return;
             }
             let mut date_within = false;
             for entry in &res.time {
@@ -638,11 +630,11 @@ impl<'a> Filters<'a> {
                 }
             }
             if !date_within {
-                return Vec::new();
+                return;
             }
         } else {
             if self.settings.reject_dateless && res.image_date.is_none() {
-                return Vec::new();
+                return;
             }
             if self.capture_matches(&res).await {
                 starts.push((res.pano_id.clone(), 0));
@@ -653,7 +645,7 @@ impl<'a> Filters<'a> {
                 // the only way to reach a fresh drop.
                 starts.extend(self.newer_captures(&res).into_iter().map(|id| (id, 0)));
                 if starts.is_empty() {
-                    return Vec::new();
+                    return;
                 }
             }
         }
@@ -665,7 +657,7 @@ impl<'a> Filters<'a> {
         self.expand_claimed_root(&res, lat, lng, claimed, &mut starts)
             .await;
 
-        self.collect(starts, claimed, on_candidate).await
+        self.collect_streaming(starts, claimed, on_candidate).await
     }
 
     /// Panorama links and timeline entries that can seed a walk without
@@ -963,11 +955,42 @@ impl<'a> Filters<'a> {
     /// shared across the whole run: an id that is already claimed (including
     /// every location already found) ends that branch instead of being walked
     /// through again. Up to 16 requests stay in flight.
+    /// Only the tests need the whole batch; generation streams instead.
+    #[cfg(test)]
     async fn collect<F, Fut>(
         &self,
         starts: Vec<(String, u32)>,
         claimed: &Mutex<HashSet<String>>,
+        on_candidate: F,
+    ) -> Vec<Pano>
+    where
+        F: FnMut(Pano) -> Fut,
+        Fut: Future<Output = bool>,
+    {
+        self.walk(starts, claimed, on_candidate, true).await
+    }
+
+    /// Generation only consumes the streamed panoramas, so it skips building
+    /// the batch vector. That vector cloned every accepted panorama, including
+    /// its links and timeline, once per sample.
+    async fn collect_streaming<F, Fut>(
+        &self,
+        starts: Vec<(String, u32)>,
+        claimed: &Mutex<HashSet<String>>,
+        on_candidate: F,
+    ) where
+        F: FnMut(Pano) -> Fut,
+        Fut: Future<Output = bool>,
+    {
+        self.walk(starts, claimed, on_candidate, false).await;
+    }
+
+    async fn walk<F, Fut>(
+        &self,
+        starts: Vec<(String, u32)>,
+        claimed: &Mutex<HashSet<String>>,
         mut on_candidate: F,
+        keep: bool,
     ) -> Vec<Pano>
     where
         F: FnMut(Pano) -> Fut,
@@ -1051,7 +1074,9 @@ impl<'a> Filters<'a> {
             }
 
             if good && out_ids.insert(pano.pano_id.clone()) {
-                out.push(pano.clone());
+                if keep {
+                    out.push(pano.clone());
+                }
                 if !on_candidate(pano).await {
                     break;
                 }

@@ -4,12 +4,13 @@
 //! every picture in the `pictures` layer; picking one is random, like the
 //! reference implementation.
 
-use super::{get_bytes, FetchResult, PanoRequest, Providers};
+use super::{evict_some, get_bytes, FetchResult, PanoRequest, Providers};
 use crate::dates::{epoch_ms_to_iso, epoch_seconds_to_iso};
 use crate::geo::{pixel_to_lat_lng, wgs84_to_tile_coord, LatLng};
 use crate::models::{Link, Pano, TimeEntry};
 use crate::protobuf::{parse_mvt, MvtFeature, MvtValue};
 use rand::seq::SliceRandom;
+use std::sync::Arc;
 
 const BASE_URL: &str = "https://gpx-tiles.streetview.vn";
 const MIN_LAT: f64 = 8.18;
@@ -89,10 +90,10 @@ fn find_cached(providers: &Providers, id: &str) -> Option<OpenMapFeature> {
     None
 }
 
-async fn load_tile(providers: &Providers, x: u32, y: u32) -> Vec<OpenMapFeature> {
+async fn load_tile(providers: &Providers, x: u32, y: u32) -> Arc<Vec<OpenMapFeature>> {
     if let Ok(tiles) = providers.openmap_tiles.lock() {
         if let Some(cached) = tiles.get(&(x, y)) {
-            return cached.clone();
+            return Arc::clone(cached);
         }
     }
 
@@ -111,11 +112,12 @@ async fn load_tile(providers: &Providers, x: u32, y: u32) -> Vec<OpenMapFeature>
         }
     }
 
+    let features = Arc::new(features);
     if let Ok(mut tiles) = providers.openmap_tiles.lock() {
-        if tiles.len() > 500 {
-            tiles.clear();
+        if tiles.len() >= 512 {
+            evict_some(&mut tiles, 256);
         }
-        tiles.insert((x, y), features.clone());
+        tiles.insert((x, y), Arc::clone(&features));
     }
     features
 }

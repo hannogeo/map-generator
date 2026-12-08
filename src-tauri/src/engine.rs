@@ -10,16 +10,18 @@
 //! cloned per sample.
 
 use crate::filters::Filters;
-use crate::geo::{GridGenerator, LatLng, PolyRings};
+use crate::geo::{distance_between, GridGenerator, LatLng, PolyRings};
 use crate::land::is_land_near;
 use crate::models::{
-    Goals, LocationEvent, Marker, PolygonDoneEvent, PolygonInput, ProgressEvent, Settings,
+    Goals, LocationEvent, Marker, PolygonDoneEvent, PolygonInput, Settings,
 };
 use crate::providers::Providers;
 use crate::reports::update_report;
 use crate::tiles::BlueLineMask;
 use futures::stream::{FuturesUnordered, StreamExt};
+use futures::FutureExt;
 use std::collections::{HashMap, HashSet};
+use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -67,6 +69,11 @@ struct PolyRuntime {
     goals: Goals,
     /// Accepted coordinates, only maintained when region spacing is on.
     found_points: Mutex<Vec<LatLng>>,
+    /// The blue-line raster is expensive to download and decode, and every
+    /// generator of a polygon used the same rectangle. Building it once per
+    /// run instead of once per generator removed a long silent pause at the
+    /// start of each run and on every country change.
+    blue_mask: tokio::sync::OnceCell<Arc<BlueLineMask>>,
 }
 
 impl PolyRuntime {
@@ -94,7 +101,42 @@ pub(crate) fn polygon_needed(polygon: &PolygonInput) -> usize {
     }
 }
 
+/// Runs the engine for one tab and always reports completion, even when the
+/// engine itself hits a panic. Without this a broken generator left the UI
+/// stuck on "Generating" with no event to tell it otherwise.
 pub async fn run(
+    app: AppHandle,
+    tab_id: String,
+    settings: Settings,
+    polygons: Vec<PolygonInput>,
+    providers: Arc<Providers>,
+    stop: Arc<AtomicBool>,
+    goals: Goals,
+) {
+    let outcome = AssertUnwindSafe(run_inner(
+        app.clone(),
+        tab_id.clone(),
+        settings,
+        polygons,
+        providers,
+        stop,
+        goals,
+    ))
+    .catch_unwind()
+    .await;
+    if outcome.is_err() {
+        eprintln!(
+            "[engine] generation for tab {} stopped on an internal error",
+            tab_id
+        );
+    }
+    let _ = app.emit(
+        "generation:finished",
+        serde_json::json!({"tabId": tab_id}),
+    );
+}
+
+async fn run_inner(
     app: AppHandle,
     tab_id: String,
     settings: Settings,
@@ -133,6 +175,7 @@ pub async fn run(
             rings: Arc::new(rings),
             goals: goals.clone(),
             found_points: Mutex::new(found_points),
+            blue_mask: tokio::sync::OnceCell::new(),
         }));
     }
 
@@ -173,19 +216,26 @@ pub async fn run(
             if ctx.stop.load(Ordering::Relaxed) {
                 break;
             }
-            run_one(ctx.clone(), poly).await;
+            run_one_guarded(ctx.clone(), poly).await;
         }
     } else {
         let mut running = FuturesUnordered::new();
         for poly in runtimes {
             for _ in 0..per_polygon {
-                running.push(run_one(ctx.clone(), poly.clone()));
+                running.push(run_one_guarded(ctx.clone(), poly.clone()));
             }
         }
         while running.next().await.is_some() {}
     }
+}
 
-    let _ = ctx.app.emit("generation:finished", serde_json::json!({"tabId": ctx.tab_id}));
+/// One generator must not take the whole run down: a panic (a malformed
+/// provider response, for example) is logged and the others keep going.
+async fn run_one_guarded(ctx: Arc<RunContext>, poly: Arc<PolyRuntime>) {
+    let outcome = AssertUnwindSafe(run_one(ctx, poly)).catch_unwind().await;
+    if outcome.is_err() {
+        eprintln!("[engine] a generator panicked; the remaining generators continue");
+    }
 }
 
 /// Runs one generator until its polygon reaches the goal, the strategy is
@@ -199,14 +249,27 @@ async fn run_one(ctx: Arc<RunContext>, poly: Arc<PolyRuntime>) {
         settings.speed.clamp(1, MAX_PER_GENERATOR)
     };
 
+    if ctx.stop.load(Ordering::Relaxed) {
+        return;
+    }
+
     let blue_mask = if settings.only_check_blue_lines {
+        // All generators of this polygon share one mask; the first one builds
+        // it while the others wait instead of downloading the same tiles again.
         Some(
-            BlueLineMask::build(
-                &ctx.providers,
-                LatLng::new(poly.rings.bounds.north, poly.rings.bounds.west),
-                LatLng::new(poly.rings.bounds.south, poly.rings.bounds.east),
-            )
-            .await,
+            poly.blue_mask
+                .get_or_init(|| async {
+                    Arc::new(
+                        BlueLineMask::build(
+                            &ctx.providers,
+                            LatLng::new(poly.rings.bounds.north, poly.rings.bounds.west),
+                            LatLng::new(poly.rings.bounds.south, poly.rings.bounds.east),
+                        )
+                        .await,
+                    )
+                })
+                .await
+                .clone(),
         )
     } else {
         None
@@ -240,11 +303,18 @@ async fn run_one(ctx: Arc<RunContext>, poly: Arc<PolyRuntime>) {
             }
             let mut point = None;
             if let Some(generator) = grid.as_mut() {
+                let mut scanned = 0u32;
                 while let Some(candidate) = generator.next_point() {
+                    scanned += 1;
+                    // Walking a huge polygon is pure CPU work on the runtime;
+                    // yield now and then so requests and events keep flowing.
+                    if scanned % 1024 == 0 {
+                        tokio::task::yield_now().await;
+                    }
                     if ctx.stop.load(Ordering::Relaxed) {
                         break;
                     }
-                    match check_point(&poly, blue_mask.as_ref(), radius, candidate, settings.use_land_mask, skip_land_mask) {
+                    match check_point(&poly, blue_mask.as_deref(), radius, candidate, settings.use_land_mask, skip_land_mask) {
                         PointCheck::Accept => {
                             point = Some(candidate);
                             break;
@@ -260,11 +330,14 @@ async fn run_one(ctx: Arc<RunContext>, poly: Arc<PolyRuntime>) {
                 let mut tries = 0u32;
                 while tries < 200_000 {
                     tries += 1;
+                    if tries % 1024 == 0 {
+                        tokio::task::yield_now().await;
+                    }
                     if ctx.stop.load(Ordering::Relaxed) {
                         break;
                     }
                     let candidate = poly.rings.random_point();
-                    match check_point(&poly, blue_mask.as_ref(), radius, candidate, settings.use_land_mask, skip_land_mask) {
+                    match check_point(&poly, blue_mask.as_deref(), radius, candidate, settings.use_land_mask, skip_land_mask) {
                         PointCheck::Accept => {
                             sea_rejections = 0;
                             point = Some(candidate);
@@ -292,16 +365,7 @@ async fn run_one(ctx: Arc<RunContext>, poly: Arc<PolyRuntime>) {
                 if task_ctx.stop.load(Ordering::Relaxed) {
                     return;
                 }
-                let found = if task_ctx.settings.find_regions {
-                    task_poly
-                        .found_points
-                        .lock()
-                        .map(|points| points.clone())
-                        .unwrap_or_default()
-                } else {
-                    Vec::new()
-                };
-                process_sample(&task_ctx, &task_poly, point, &found).await
+                process_sample(&task_ctx, &task_poly, point).await
             });
         }
 
@@ -359,9 +423,27 @@ fn check_point(
     PointCheck::Accept
 }
 
-async fn process_sample(ctx: &RunContext, poly: &PolyRuntime, point: LatLng, found: &[LatLng]) {
+async fn process_sample(ctx: &RunContext, poly: &PolyRuntime, point: LatLng) {
     if ctx.stop.load(Ordering::Relaxed) {
         return;
+    }
+    // Region spacing rejected this sample point. Checking it here instead of
+    // inside the filter chain keeps it out of the request pipeline and avoids
+    // copying the growing coordinate list into every sample.
+    if ctx.settings.find_regions {
+        let limit = ctx.settings.region_radius * 1000.0;
+        let blocked = poly
+            .found_points
+            .lock()
+            .map(|points| {
+                points
+                    .iter()
+                    .any(|other| distance_between(*other, point) < limit)
+            })
+            .unwrap_or(false);
+        if blocked {
+            return;
+        }
     }
     let filters = Filters::new(&ctx.settings, &ctx.providers, &poly.rings);
     let needed = poly.needed();
@@ -369,7 +451,7 @@ async fn process_sample(ctx: &RunContext, poly: &PolyRuntime, point: LatLng, fou
     // Emit each linked panorama as soon as it passes the filters, rather than
     // returning a batch after the whole link traversal has finished.
     filters
-        .candidates(point.lat, point.lng, found, &ctx.claimed, |pano| {
+        .candidates(point.lat, point.lng, &ctx.claimed, |pano| {
             let filters = &filters;
             async move {
                 if ctx.stop.load(Ordering::Relaxed) {
@@ -431,16 +513,6 @@ async fn try_add_marker(
             location: marker.clone(),
         },
     );
-    let _ = ctx.app.emit(
-        "generation:progress",
-        ProgressEvent {
-            tab_id: ctx.tab_id.clone(),
-            polygon_id: poly.id.clone(),
-            found: found_len,
-            needed,
-        },
-    );
-
     if ctx.settings.notification.enabled {
         let elapsed = ctx.start.elapsed().as_secs_f64();
         let elapsed_str = format!("{:.1}", elapsed);

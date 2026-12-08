@@ -3,11 +3,14 @@
 //! Coverage is a static GeoJSON tile pyramid. Generation only ever asks for the
 //! zoom 15 tile that contains the point, which is one HTTP request per tile.
 
-use super::{as_f64, as_str, field, get_json, idx, FetchResult, PanoRequest, Providers};
+use super::{
+    as_f64, as_str, evict_some, field, get_json, idx, FetchResult, PanoRequest, Providers,
+};
 use crate::geo::wgs84_to_tile_coord;
 use crate::models::{Link, Pano, TimeEntry};
 use rand::seq::SliceRandom;
 use std::collections::HashSet;
+use std::sync::Arc;
 
 const TILE_URL: &str =
     "https://360.asig.gov.al/AlbaniaStreetView/player2/tiles-1674737600";
@@ -98,10 +101,10 @@ fn find_cached(providers: &Providers, id: &str) -> Option<AsigFeature> {
     None
 }
 
-async fn load_tile(providers: &Providers, x: u32, y: u32) -> Vec<AsigFeature> {
+async fn load_tile(providers: &Providers, x: u32, y: u32) -> Arc<Vec<AsigFeature>> {
     if let Ok(tiles) = providers.asig_tiles.lock() {
         if let Some(cached) = tiles.get(&(x, y)) {
-            return cached.clone();
+            return Arc::clone(cached);
         }
     }
 
@@ -147,11 +150,12 @@ async fn load_tile(providers: &Providers, x: u32, y: u32) -> Vec<AsigFeature> {
         }
     }
 
+    let features = Arc::new(features);
     if let Ok(mut tiles) = providers.asig_tiles.lock() {
-        if tiles.len() > 500 {
-            tiles.clear();
+        if tiles.len() >= 512 {
+            evict_some(&mut tiles, 256);
         }
-        tiles.insert((x, y), features.clone());
+        tiles.insert((x, y), Arc::clone(&features));
     }
     features
 }

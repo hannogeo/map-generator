@@ -4,16 +4,19 @@
 //! every panorama position. There is no search endpoint, so the closest pano in
 //! the tile of the requested point is used, exactly like the reference.
 
-use super::{
-    get_bytes, FetchResult, PanoRequest, Providers,
-};
+use super::{evict_some, get_bytes, tile_lock, FetchResult, PanoRequest, Providers};
 use crate::dates::epoch_ms_to_iso;
 use crate::geo::{distance_between, tile_coord_to_wgs84, wgs84_to_tile_coord, LatLng};
 use crate::models::{Pano, TimeEntry};
 use crate::protobuf::{apple_camera_type, apple_heading, parse_apple_tile};
+use std::sync::Arc;
 
 const TILE_STYLE: &str = "style=57&size=2&scale=0&v=0&preflight=2";
 const AUTH_TOKEN: &str = "w31CPGRO/n7BsFPh8X7kZnFG0LDj9pAuR8nTtH3xhH8=";
+/// Look Around tiles carry a full panorama record per position, so only a
+/// small window of them is kept. Without a cap the map grew to hundreds of
+/// megabytes over a long run.
+const TILE_LIMIT: usize = 1024;
 
 #[derive(Debug, Clone)]
 pub struct AppleLocation {
@@ -34,7 +37,7 @@ pub async fn fetch(providers: &Providers, req: &PanoRequest) -> FetchResult {
     let locations = get_tile(providers, x, y).await;
     let mut closest: Option<&AppleLocation> = None;
     let mut best = f64::INFINITY;
-    for location in &locations {
+    for location in locations.iter() {
         let distance = distance_between(
             LatLng::new(lat, lng),
             LatLng::new(location.pano.lat, location.pano.lng),
@@ -50,10 +53,18 @@ pub async fn fetch(providers: &Providers, req: &PanoRequest) -> FetchResult {
     }
 }
 
-async fn get_tile(providers: &Providers, x: u32, y: u32) -> Vec<AppleLocation> {
+async fn get_tile(providers: &Providers, x: u32, y: u32) -> Arc<Vec<AppleLocation>> {
     if let Ok(tiles) = providers.apple_tiles.lock() {
         if let Some(cached) = tiles.get(&(x, y)) {
-            return cached.clone();
+            return Arc::clone(cached);
+        }
+    }
+    // Samples cluster inside the same tile; share one download between them.
+    let lock = tile_lock(&providers.apple_tile_locks, &(x, y));
+    let _guard = lock.lock().await;
+    if let Ok(tiles) = providers.apple_tiles.lock() {
+        if let Some(cached) = tiles.get(&(x, y)) {
+            return Arc::clone(cached);
         }
     }
 
@@ -128,11 +139,12 @@ async fn get_tile(providers: &Providers, x: u32, y: u32) -> Vec<AppleLocation> {
         }
     }
 
+    let locations = Arc::new(locations);
     if let Ok(mut tiles) = providers.apple_tiles.lock() {
-        if tiles.len() > 4000 {
-            tiles.clear();
+        if tiles.len() >= TILE_LIMIT {
+            evict_some(&mut tiles, TILE_LIMIT / 2);
         }
-        tiles.insert((x, y), locations.clone());
+        tiles.insert((x, y), Arc::clone(&locations));
     }
     locations
 }

@@ -9,11 +9,12 @@
 
 use crate::geo::{lat_lng_to_pixel, LatLng};
 use crate::models::TileColorConfig;
-use crate::providers::{get_bytes, Providers};
+use crate::providers::{evict_some, get_bytes, tile_lock, Providers};
 use image::imageops::FilterType;
 use image::RgbaImage;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 const TILE_SIZE: i64 = 256;
 const MASK_MAX_TILES: i64 = 5;
@@ -46,6 +47,13 @@ async fn decode_rgba(bytes: &[u8]) -> Option<RgbaImage> {
     Some(image.to_rgba8())
 }
 
+fn cached_overlay(
+    providers: &Providers,
+    key: (u8, u8, u32, u32),
+) -> Option<Arc<Vec<u8>>> {
+    providers.line_tiles.lock().ok()?.get(&key).cloned()
+}
+
 /// Alpha channel of one overlay tile, cached per variant/zoom/tile.
 async fn overlay_tile(
     providers: &Providers,
@@ -62,10 +70,19 @@ async fn overlay_tile(
         x.rem_euclid(span) as u32,
         y.rem_euclid(span) as u32,
     );
-    if let Ok(cache) = providers.line_tiles.lock() {
-        if let Some(tile) = cache.get(&key) {
-            return Some(tile.clone());
-        }
+    if let Some(tile) = cached_overlay(providers, key) {
+        return Some(tile);
+    }
+    // Decoding a tile costs a few milliseconds and neighbouring samples share
+    // most of their tiles, so only one sample decodes a tile at a time. The
+    // wait is bounded: a slow or failing tile must not queue every sample
+    // behind it.
+    let lock = tile_lock(&providers.line_tile_locks, &key);
+    let _guard = tokio::time::timeout(Duration::from_millis(250), lock.lock())
+        .await
+        .ok();
+    if let Some(tile) = cached_overlay(providers, key) {
+        return Some(tile);
     }
 
     let bytes = get_bytes(providers, &url, &[]).await?;
@@ -82,8 +99,10 @@ async fn overlay_tile(
 
     let tile = Arc::new(alpha);
     if let Ok(mut cache) = providers.line_tiles.lock() {
+        // Dropping everything at the cap evicted the tiles the running samples
+        // were about to use, so they were downloaded and decoded again.
         if cache.len() >= MAX_CACHED_TILES {
-            cache.clear();
+            evict_some(&mut cache, MAX_CACHED_TILES / 2);
         }
         cache.insert(key, tile.clone());
     }

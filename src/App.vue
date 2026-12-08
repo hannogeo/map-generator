@@ -830,11 +830,16 @@ const bookmarkDeleteOpen = ref(false)
 const bookmarkToDelete = ref<SettingsBookmark | null>(null)
 const bookmarkMenu = ref<{ id: string; x: number; y: number } | null>(null)
 
+/**
+ * Each tab owns its own objects, so switching only swaps references. Deep
+ * cloning here copied every location twice per tab switch and once per save,
+ * which is what made long runs stall.
+ */
 function syncRefsToTab(tab: WorkspaceTab = activeTab.value) {
-  tab.settings = clone(settings.value)
-  tab.polygons = clone(polygons.value)
-  tab.markers = clone(markers.value)
-  tab.orphanMarkers = clone(orphanMarkers.value)
+  tab.settings = settings.value
+  tab.polygons = polygons.value
+  tab.markers = markers.value
+  tab.orphanMarkers = orphanMarkers.value
   tab.running = running.value
   tab.stopping = stopping.value
   tab.status = status.value
@@ -843,10 +848,10 @@ function syncRefsToTab(tab: WorkspaceTab = activeTab.value) {
 }
 
 function loadTabIntoRefs(tab: WorkspaceTab) {
-  settings.value = clone(tab.settings)
-  polygons.value = clone(tab.polygons)
-  markers.value = clone(tab.markers)
-  orphanMarkers.value = clone(tab.orphanMarkers)
+  settings.value = tab.settings
+  polygons.value = tab.polygons
+  markers.value = tab.markers
+  orphanMarkers.value = tab.orphanMarkers
   running.value = tab.running
   stopping.value = tab.stopping
   status.value = tab.status
@@ -854,10 +859,35 @@ function loadTabIntoRefs(tab: WorkspaceTab) {
   runStartedAt = tab.runStartedAt
 }
 
-function persistTabs() {
+let tabsPersistTimer: number | undefined
+
+/**
+ * Only the tab layout and its settings survive a restart: closing the window
+ * discards every location (see endSession), so storing the marker lists here
+ * would burn time and localStorage quota on data that is never read back.
+ */
+function persistTabs(immediate = false) {
+  if (immediate) {
+    if (tabsPersistTimer) {
+      window.clearTimeout(tabsPersistTimer)
+      tabsPersistTimer = undefined
+    }
+    writeTabs()
+    return
+  }
+  // Generation touches the state many times per second; one write is enough.
+  if (tabsPersistTimer) return
+  tabsPersistTimer = window.setTimeout(() => {
+    tabsPersistTimer = undefined
+    writeTabs()
+  }, 800)
+}
+
+function writeTabs() {
   try {
     syncRefsToTab()
-    localStorage.setItem(TABS_STORE_KEY, JSON.stringify(tabs.value))
+    const snapshot = tabs.value.map(tab => ({ id: tab.id, name: tab.name, settings: tab.settings }))
+    localStorage.setItem(TABS_STORE_KEY, JSON.stringify(snapshot))
     localStorage.setItem(ACTIVE_TAB_KEY, activeTabId.value)
   } catch {}
 }
@@ -1036,10 +1066,16 @@ async function closeTab(id: string) {
 function normalizedSettings(v: Settings) {
   return JSON.stringify(mergeSettings(clone(defaultSettings), clone(v)))
 }
+/** Re-normalising every bookmark on every render of the tab bar was costly. */
+const bookmarkKeys = computed(() =>
+  bookmarks.value.map(bookmark => ({ name: bookmark.name, key: normalizedSettings(bookmark.settings) }))
+)
+
 function matchingBookmarkName(settingsValue: Settings): string | null {
+  const keys = bookmarkKeys.value
+  if (!keys.length) return null
   const n = normalizedSettings(settingsValue)
-  const match = bookmarks.value.find(b => normalizedSettings(b.settings) === n)
-  return match ? match.name : null
+  return keys.find(bookmark => bookmark.key === n)?.name ?? null
 }
 function displayTabName(tab: WorkspaceTab): string {
   const settingsValue = tab.id === activeTabId.value ? settings.value : tab.settings
@@ -1185,6 +1221,21 @@ const markerLayers: Array<{ marker: MarkerRecord; layer: L.CircleMarker }> = []
 const panoDotTiles = new Map<string, PanoDotTile['dots']>()
 const panoDotFetching = new Set<string>()
 const seenMarkers = new Set<string>()
+
+/**
+ * A background tab only needs a membership test, so its id set is built once
+ * per location array instead of being rebuilt for every incoming location.
+ */
+const tabSeenCache = new WeakMap<Array<{ panoId?: string; source?: string }>, Set<string>>()
+
+function seenForTab(list: Array<{ panoId?: string; source?: string }>): Set<string> {
+  let set = tabSeenCache.get(list)
+  if (!set) {
+    set = new Set(list.map(marker => `${marker.panoId ?? ''}|${marker.source ?? ''}`))
+    tabSeenCache.set(list, set)
+  }
+  return set
+}
 const unlisteners: Array<() => void> = []
 let unlistenClose: (() => void) | undefined
 
@@ -1399,13 +1450,13 @@ onMounted(async () => {
     const isActive = tab.id === activeTabId.value
     const tPolygons = isActive ? polygons.value : tab.polygons
     const tMarkers = isActive ? markers.value : tab.markers
-    const tSeen = isActive ? seenMarkers : new Set(tMarkers.map((m: any) => `${m.panoId ?? ''}|${m.source ?? ''}`))
+    const tSeen = isActive ? seenMarkers : seenForTab(tMarkers)
     const polygon = tPolygons.find((p: Polygon) => p.id === payload.polygonId)
     if (!polygon) return
     const marker = payload.location as MarkerRecord
     const key = `${marker.panoId ?? ''}|${marker.source ?? ''}`
-    if ((isActive ? seenMarkers.has(key) : tSeen.has(key))) return
-    if (isActive) seenMarkers.add(key)
+    if (tSeen.has(key)) return
+    tSeen.add(key)
     marker.polygonId = payload.polygonId
     marker.areaName = polygon.name
     tMarkers.push(marker)
@@ -1413,22 +1464,11 @@ onMounted(async () => {
     if (isActive) {
       addMarkerToMap(marker)
       setProgressStatus(`${polygon.name}: ${polygon.found.length}/${polygon.nbNeeded}`)
-      persistPolygons()
+      persistTabs()
     } else {
       tab.status = `${polygon.name}: ${polygon.found.length}/${polygon.nbNeeded}`
       persistTabs()
     }
-  }))
-  unlisteners.push(await listen('generation:progress', (event: any) => {
-    const payload = event.payload
-    const tab = tabById(payload.tabId)
-    if (!tab) return
-    const isActive = tab.id === activeTabId.value
-    const tPolygons = isActive ? polygons.value : tab.polygons
-    const polygon = tPolygons.find((p: Polygon) => p.id === payload.polygonId)
-    const msg = polygon ? `${polygon.name}: ${payload.found}/${payload.needed ?? polygon.nbNeeded}` : tab.status
-    if (isActive) setProgressStatus(msg)
-    else tab.status = msg
   }))
   unlisteners.push(await listen('generation:polygon-done', (event: any) => {
     const payload = event.payload
@@ -1438,7 +1478,7 @@ onMounted(async () => {
     const tPolygons = isActive ? polygons.value : tab.polygons
     const polygon = tPolygons.find((p: Polygon) => p.id === payload.polygonId)
     const msg = polygon ? `${polygon.name} complete` : 'Polygon complete'
-    if (isActive) { status.value = msg; persistPolygons() }
+    if (isActive) { status.value = msg; persistTabs() }
     else { tab.status = msg; persistTabs() }
   }))
   unlisteners.push(await listen('generation:finished', (event: any) => {
@@ -1452,7 +1492,6 @@ onMounted(async () => {
       running.value = false
       stopping.value = false
       status.value = `Finished · ${locationCount(markers.value.length)}`
-      persistPolygons()
       persistTabs()
     } else {
       if (!tab.running) return
@@ -1482,7 +1521,8 @@ onMounted(async () => {
         syncRefsToTab()
         clearGenerationState()
         for (const tab of tabs.value) { tab.polygons = []; tab.markers = []; tab.orphanMarkers = []; tab.running = false; tab.stopping = false; tab.status = 'Ready'; tab.runElapsed = 0; tab.runStartedAt = 0 }
-        persistTabs()
+        // The window is about to be destroyed; a deferred write would never run.
+        persistTabs(true)
         markCleanExit()
       } finally {
         await appWindow.destroy()
@@ -1512,7 +1552,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('keydown', onKeyDown)
   if (unlistenClose) unlistenClose()
   unlisteners.forEach(unlisten => unlisten())
-  persistPolygons(true)
+  persistTabs(true)
   if (map) map.remove()
 })
 
@@ -1529,7 +1569,8 @@ function endSession() {
     if (map) clearGenerationState()
     for (const tab of tabs.value) { tab.polygons = []; tab.markers = []; tab.orphanMarkers = []; tab.running = false; tab.stopping = false; tab.status = 'Ready'; tab.runElapsed = 0; tab.runStartedAt = 0 }
     syncRefsToTab()
-    persistTabs()
+    // The page is going away; a deferred write would never run.
+    persistTabs(true)
     markCleanExit()
   } catch (error) {
     console.warn('clear on unload failed', error)
@@ -1541,44 +1582,6 @@ function markCleanExit() {
   try {
     localStorage.setItem(CLEAN_EXIT_KEY, '1')
   } catch {}
-}
-
-let persistTimer: number | undefined
-
-function persistPolygons(immediate = false) {
-  if (immediate) {
-    if (persistTimer) {
-      window.clearTimeout(persistTimer)
-      persistTimer = undefined
-    }
-    writePolygons()
-    return
-  }
-  // Generation can emit hundreds of locations per second; writing the whole
-  // list on every event wastes time, so coalesce the writes.
-  if (persistTimer) return
-  persistTimer = window.setTimeout(() => {
-    persistTimer = undefined
-    writePolygons()
-  }, 1500)
-}
-
-function writePolygons() {
-  try {
-    const slim = polygons.value.map(p => ({
-      id: p.id,
-      name: p.name,
-      geometry: p.geometry,
-      nbNeeded: p.nbNeeded,
-      found: p.found,
-      countryCode: p.countryCode,
-    }))
-    localStorage.setItem(POLYGONS_KEY, JSON.stringify(slim))
-  } catch {}
-  try {
-    localStorage.setItem(ORPHAN_LOCATIONS_KEY, JSON.stringify(orphanMarkers.value))
-  } catch {}
-  persistTabs()
 }
 
 /** Locations from removed areas survive reloads even without their polygon. */
@@ -1873,7 +1876,7 @@ function toggleCountryByIndex(index: number) {
     })
   }
   refreshCountryStyles()
-  persistPolygons()
+  persistTabs()
 }
 
 function stopDrawPreviewFrame() {
@@ -2037,7 +2040,7 @@ function finishDraw() {
     }
     polygons.value.push(polygon)
     addCustomLayer(polygon)
-    persistPolygons()
+    persistTabs()
   }
   cancelDrawing()
   status.value = 'Ready'
@@ -2082,7 +2085,7 @@ function confirmClearPolygonLocations() {
   if (!polygon) return
   removeMarkerRecords(polygon.found)
   polygon.found = []
-  persistPolygons(true)
+  persistTabs(true)
   status.value = `Cleared locations in "${polygon.name}"`
 }
 
@@ -2143,7 +2146,7 @@ function confirmRename() {
   }
   if (renameSessionPolygon.value) {
     if (name) renameSessionPolygon.value.name = name
-    persistPolygons()
+    persistTabs()
   } else if (renameSavedPolygonTarget.value) {
     if (name) renameSavedPolygonTarget.value.name = name
     persistSavedPolygons()
@@ -2161,7 +2164,7 @@ function removePolygon(id: string) {
   polygons.value = polygons.value.filter(p => p.id !== id)
   if (!id.startsWith('country-')) restoreCustomLayers()
   refreshCountryStyles()
-  persistPolygons()
+  persistTabs()
   if (polygon) status.value = `Removed "${polygon.name}" · locations kept`
 }
 
@@ -2210,7 +2213,7 @@ function loadSavedPolygon(saved: any) {
   polygons.value.push(polygon)
   addCustomLayer(polygon)
   refreshCountryStyles()
-  persistPolygons()
+  persistTabs()
   status.value = `Loaded "${saved.name}"`
 }
 
@@ -2243,7 +2246,7 @@ function removeAllPolygons() {
   polygons.value = []
   customLayer.clearLayers()
   refreshCountryStyles()
-  persistPolygons()
+  persistTabs()
   status.value = 'Areas removed · locations kept'
 }
 
@@ -2269,7 +2272,7 @@ async function importGeoJson() {
       addCustomLayer(polygon)
     }
     status.value = `Imported ${features.length} polygon(s)`
-    persistPolygons()
+    persistTabs()
   } catch (error) {
     status.value = `Import failed: ${String(error)}`
   }
@@ -2278,12 +2281,14 @@ async function importGeoJson() {
 function onGoalChange(polygon: Polygon) {
   if (!Number.isFinite(polygon.nbNeeded) || polygon.nbNeeded < 0) polygon.nbNeeded = 0
   polygon.nbNeeded = Math.max(polygon.found.length, polygon.nbNeeded)
-  persistPolygons(true)
+  persistTabs()
   // A running generator reads this goal on its next loop, so the change takes
   // effect immediately. Once the run has finished, the user starts a new one.
   if (running.value && !stopping.value) {
-    invoke('update_goals', { goals: [{ id: polygon.id, nbNeeded: polygon.nbNeeded }] })
-      .catch(error => console.warn('goal update failed', error))
+    invoke('update_goals', {
+      tabId: activeTabId.value,
+      goals: [{ id: polygon.id, nbNeeded: polygon.nbNeeded }],
+    }).catch(error => console.warn('goal update failed', error))
   }
 }
 
@@ -2816,7 +2821,7 @@ function clearGenerationState() {
   customLayer.clearLayers()
   refreshCountryStyles()
   // Write immediately: the app can be closing right after this.
-  persistPolygons(true)
+  persistTabs(true)
 }
 
 function cancelReset() {
@@ -3017,7 +3022,7 @@ function finishEdit() {
   polygon.geometry = { type: 'Polygon', coordinates: [coordinates] }
   cancelEdit(false)
   restoreCustomLayers()
-  persistPolygons()
+  persistTabs()
   status.value = 'Polygon updated'
 }
 
@@ -3052,7 +3057,7 @@ function clearAllLocations() {
   cancelClusterRebuild()
   clusterLayer.clearLayers()
   removeEmptyMarkerRenderer()
-  persistPolygons(true)
+  persistTabs(true)
 }
 
 function confirmClearAllLocations() {

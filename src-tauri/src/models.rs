@@ -437,15 +437,6 @@ pub struct LocationEvent {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ProgressEvent {
-    pub tab_id: String,
-    pub polygon_id: String,
-    pub found: usize,
-    pub needed: usize,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
 pub struct PolygonDoneEvent {
     pub tab_id: String,
     pub polygon_id: String,

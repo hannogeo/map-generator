@@ -53,18 +53,16 @@ pub async fn start_generation(
     let stop = Arc::new(AtomicBool::new(false));
     let goals_clone = goals.clone();
     let stop_clone = stop.clone();
-    let app_clone = app.clone();
-    let settings_clone = settings.clone();
-    let polygons_clone = polygons.clone();
-    let providers_clone = providers.clone();
+    // The run owns the polygon list from here on. Copying it would duplicate
+    // every already found marker and the country outlines at each start.
     let tab_id_clone = tab_id.clone();
     let task = tokio::spawn(async move {
         engine::run(
-            app_clone,
+            app,
             tab_id_clone,
-            settings_clone,
-            polygons_clone,
-            providers_clone,
+            settings,
+            polygons,
+            providers,
             stop_clone,
             goals_clone,
         )

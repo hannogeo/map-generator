@@ -23,7 +23,7 @@ pub mod asig;
 use crate::models::{Pano, PanoDot};
 use serde_json::Value;
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,19 +94,70 @@ impl PanoRequest {
 }
 
 const CACHE_LIMIT: usize = 6000;
+/// Photometa tiles are large (thousands of dots each). A long run over a big
+/// area touches far more z17 tiles than it needs at once, so the cache is
+/// bounded; without a cap it grew to hundreds of megabytes on big runs.
+const GOOGLE_ZOOM_LIMIT: usize = 512;
+pub(crate) const TILE_LOCK_LIMIT: usize = 2048;
+
+/// Drops a random slice of a full cache. Cheaper and less disruptive than
+/// clearing it, which threw away the tiles the current samples were using.
+pub(crate) fn evict_some<K: std::hash::Hash + Eq + Clone, V>(
+    map: &mut HashMap<K, V>,
+    keep: usize,
+) {
+    if map.len() <= keep {
+        return;
+    }
+    let drop_count = map.len() - keep;
+    let keys: Vec<K> = map.keys().take(drop_count).cloned().collect();
+    for key in keys {
+        map.remove(&key);
+    }
+}
+
+/// One async lock per cached tile, keyed like the cache it guards.
+pub(crate) type TileLocks<K> = Mutex<HashMap<K, Arc<tokio::sync::Mutex<()>>>>;
+
+/// Concurrent samples in a dense area used to download and decode the same tile
+/// dozens of times at once.
+pub(crate) fn tile_lock<K>(locks: &TileLocks<K>, key: &K) -> Arc<tokio::sync::Mutex<()>>
+where
+    K: std::hash::Hash + Eq + Clone,
+{
+    let Ok(mut locks) = locks.lock() else {
+        return Arc::new(tokio::sync::Mutex::new(()));
+    };
+    if let Some(lock) = locks.get(key) {
+        return lock.clone();
+    }
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    if locks.len() >= TILE_LOCK_LIMIT {
+        evict_some(&mut locks, TILE_LOCK_LIMIT / 2);
+    }
+    locks.insert(key.clone(), lock.clone());
+    lock
+}
 
 pub struct Providers {
     pub client: reqwest::Client,
     cache: Mutex<HashMap<String, Pano>>,
-    pub apple_tiles: Mutex<HashMap<(u32, u32), Vec<apple::AppleLocation>>>,
+    pub apple_tiles: Mutex<HashMap<(u32, u32), Arc<Vec<apple::AppleLocation>>>>,
+    pub apple_tile_locks: TileLocks<(u32, u32)>,
     /// Cached z17 photometa tiles with their fetch time. Entries expire so
     /// coverage released mid-run can still be picked up.
-    pub google_zoom: Mutex<HashMap<(u32, u32), (std::time::Instant, Vec<PanoDot>)>>,
-    pub openmap_tiles: Mutex<HashMap<(u32, u32), Vec<openmap::OpenMapFeature>>>,
-    pub asig_tiles: Mutex<HashMap<(u32, u32), Vec<asig::AsigFeature>>>,
+    pub google_zoom: Mutex<HashMap<(u32, u32), (std::time::Instant, Arc<Vec<PanoDot>>)>>,
+    /// One async lock per photometa tile: concurrent samples in a dense area
+    /// used to download and parse the same tile dozens of times at once.
+    pub google_zoom_locks: TileLocks<(u32, u32)>,
+    pub openmap_tiles: Mutex<HashMap<(u32, u32), Arc<Vec<openmap::OpenMapFeature>>>>,
+    pub asig_tiles: Mutex<HashMap<(u32, u32), Arc<Vec<asig::AsigFeature>>>>,
     pub vegbilder: Mutex<HashMap<String, Vec<vegbilder::VegbilderFeature>>>,
     /// Alpha channels of overlay tiles, keyed by `(variant, zoom, x, y)`.
     pub line_tiles: Mutex<HashMap<(u8, u8, u32, u32), std::sync::Arc<Vec<u8>>>>,
+    /// One async lock per overlay tile for the same reason as the photometa
+    /// tile locks above.
+    pub line_tile_locks: TileLocks<(u8, u8, u32, u32)>,
     pub mapycz_key: Mutex<String>,
 }
 
@@ -135,11 +186,14 @@ impl Providers {
             client,
             cache: Mutex::new(HashMap::new()),
             apple_tiles: Mutex::new(HashMap::new()),
+            apple_tile_locks: Mutex::new(HashMap::new()),
             google_zoom: Mutex::new(HashMap::new()),
+            google_zoom_locks: Mutex::new(HashMap::new()),
             openmap_tiles: Mutex::new(HashMap::new()),
             asig_tiles: Mutex::new(HashMap::new()),
             vegbilder: Mutex::new(HashMap::new()),
             line_tiles: Mutex::new(HashMap::new()),
+            line_tile_locks: Mutex::new(HashMap::new()),
             mapycz_key: Mutex::new(String::new()),
         }
     }
@@ -164,8 +218,11 @@ impl Providers {
 
     fn cache_set(&self, pano: &Pano) {
         if let Ok(mut cache) = self.cache.lock() {
+            // Clearing the whole cache at the limit made the following samples
+            // refetch everything (each panorama record is a few kilobytes).
             if cache.len() >= CACHE_LIMIT {
-                cache.clear();
+                // Drop half at once so the cache does not evict on every insert.
+                evict_some(&mut cache, CACHE_LIMIT / 2);
             }
             cache.insert(format!("{}:{}", pano.provider, pano.pano_id), pano.clone());
         }
@@ -310,4 +367,20 @@ pub fn month_string(year: &Value, month: &Value) -> Option<String> {
         return None;
     }
     Some(format!("{:04}-{:02}", y, m))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::evict_some;
+    use std::collections::HashMap;
+
+    #[test]
+    fn eviction_keeps_exactly_the_keep_count() {
+        let mut map: HashMap<u32, u32> = (0..10).map(|i| (i, i)).collect();
+        evict_some(&mut map, 4);
+        assert_eq!(map.len(), 4);
+        // A cache at the keep count must not lose anything else.
+        evict_some(&mut map, 4);
+        assert_eq!(map.len(), 4);
+    }
 }

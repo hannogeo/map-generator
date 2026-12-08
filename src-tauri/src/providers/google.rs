@@ -13,6 +13,8 @@ use super::{
 use crate::models::{Link, Pano, PanoDot, TimeEntry};
 use rand::seq::SliceRandom;
 use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const RPC: &str = "https://maps.googleapis.com/$rpc/google.internal.maps.mapsjs.v1.MapsJsInternalService";
@@ -22,6 +24,10 @@ const ZOOM_METADATA_TRIES: usize = 4;
 /// Tile lists are refetched periodically so coverage released during a long
 /// run does not stay invisible behind an old cache entry.
 const ZOOM_CACHE_TTL: Duration = Duration::from_secs(60);
+/// Empty tiles are cached only briefly. Keeping them stops a burst of samples
+/// in one uncovered tile from downloading it one after another, while a run
+/// still picks up coverage published a few seconds later.
+const ZOOM_EMPTY_TTL: Duration = Duration::from_secs(5);
 
 pub async fn fetch(providers: &Providers, req: &PanoRequest, zoom: bool) -> FetchResult {
     if let Some(pano) = req.pano.as_deref().filter(|p| !p.is_empty()) {
@@ -52,28 +58,68 @@ fn photometa_url(x: u32, y: u32) -> String {
     format!("{PHOTOMETA}?pb=!1m1!1smaps_sv.tactile!6m3!1i{x}!2i{y}!3i17!8b1")
 }
 
-/// Tile dots are shared by samples in the same z17 tile, but expire after a
-/// minute so a drive published mid-run can still be discovered. Empty tiles
-/// are never cached, so new coverage there is picked up on the next sample.
-async fn tile_dots(providers: &Providers, lat: f64, lng: f64) -> Vec<PanoDot> {
-    let (x, y) = zoom_tile(lat, lng);
-    if let Ok(cache) = providers.google_zoom.lock() {
-        if let Some((fetched, dots)) = cache.get(&(x, y)) {
-            if fetched.elapsed() < ZOOM_CACHE_TTL {
-                return dots.clone();
-            }
-        }
+/// Drops the oldest photometa tiles. Evicting by age keeps the tiles the
+/// current samples are working with, unlike dropping arbitrary keys.
+fn evict_oldest(
+    cache: &mut HashMap<(u32, u32), (Instant, Arc<Vec<PanoDot>>)>,
+    keep: usize,
+) {
+    if cache.len() <= keep {
+        return;
     }
-    let Some(text) = get_text(providers, &photometa_url(x, y)).await else {
-        return Vec::new();
+    let mut ages: Vec<((u32, u32), Instant)> = cache
+        .iter()
+        .map(|(key, (fetched, _))| (*key, *fetched))
+        .collect();
+    ages.sort_unstable_by_key(|(_, fetched)| *fetched);
+    for (key, _) in ages.into_iter().take(cache.len() - keep) {
+        cache.remove(&key);
+    }
+}
+
+/// A fresh cached tile, shared instead of cloned. A tile holds thousands of
+/// dots and every sample inside it used to copy all of them.
+fn cached_tile(providers: &Providers, key: (u32, u32)) -> Option<Arc<Vec<PanoDot>>> {
+    let cache = providers.google_zoom.lock().ok()?;
+    let (fetched, dots) = cache.get(&key)?;
+    let ttl = if dots.is_empty() {
+        ZOOM_EMPTY_TTL
+    } else {
+        ZOOM_CACHE_TTL
     };
-    let dots = parse_photometa(&text);
+    if fetched.elapsed() < ttl {
+        Some(dots.clone())
+    } else {
+        None
+    }
+}
+
+/// Tile dots are shared by samples in the same z17 tile, but expire after a
+/// minute so a drive published mid-run can still be discovered.
+async fn tile_dots(providers: &Providers, lat: f64, lng: f64) -> Arc<Vec<PanoDot>> {
+    let key = zoom_tile(lat, lng);
+    if let Some(dots) = cached_tile(providers, key) {
+        return dots;
+    }
+    // Many parallel samples land in the same tile; without the lock each of
+    // them downloaded and parsed it again.
+    let lock = super::tile_lock(&providers.google_zoom_locks, &key);
+    let _guard = lock.lock().await;
+    // Another sample may have loaded the tile while this one waited.
+    if let Some(dots) = cached_tile(providers, key) {
+        return dots;
+    }
+    // A failed download is remembered for a few seconds too, so the samples
+    // already queueing behind this one do not each retry it.
+    let dots = match get_text(providers, &photometa_url(key.0, key.1)).await {
+        Some(text) => Arc::new(parse_photometa(&text)),
+        None => Arc::new(Vec::new()),
+    };
     if let Ok(mut cache) = providers.google_zoom.lock() {
-        if dots.is_empty() {
-            cache.remove(&(x, y));
-        } else {
-            cache.insert((x, y), (Instant::now(), dots.clone()));
+        if cache.len() >= super::GOOGLE_ZOOM_LIMIT {
+            evict_oldest(&mut cache, super::GOOGLE_ZOOM_LIMIT / 2);
         }
+        cache.insert(key, (Instant::now(), dots.clone()));
     }
     dots
 }
@@ -81,9 +127,9 @@ async fn tile_dots(providers: &Providers, lat: f64, lng: f64) -> Vec<PanoDot> {
 async fn tile_pano_ids(providers: &Providers, lat: f64, lng: f64) -> Vec<String> {
     tile_dots(providers, lat, lng)
         .await
-        .into_iter()
+        .iter()
         .filter(|dot| !dot.pano_id.is_empty())
-        .map(|dot| dot.pano_id)
+        .map(|dot| dot.pano_id.clone())
         .collect()
 }
 
@@ -96,9 +142,9 @@ pub async fn nearby_pano_ids(
     lng: f64,
     limit: usize,
 ) -> Vec<String> {
-    let mut dots: Vec<PanoDot> = tile_dots(providers, lat, lng)
-        .await
-        .into_iter()
+    let tile = tile_dots(providers, lat, lng).await;
+    let mut dots: Vec<&PanoDot> = tile
+        .iter()
         .filter(|dot| !dot.pano_id.is_empty())
         .collect();
     dots.sort_by(|a, b| {
@@ -108,8 +154,8 @@ pub async fn nearby_pano_ids(
     });
     let mut seen = std::collections::HashSet::new();
     dots.into_iter()
-        .filter(|dot| seen.insert(dot.pano_id.clone()))
-        .map(|dot| dot.pano_id)
+        .filter(|dot| seen.insert(dot.pano_id.as_str()))
+        .map(|dot| dot.pano_id.clone())
         .take(limit)
         .collect()
 }
