@@ -11,7 +11,6 @@ use super::{
     as_f64, as_str, get_text, idx, month_string, post_json, FetchResult, PanoRequest, Providers,
 };
 use crate::models::{Link, Pano, PanoDot, TimeEntry};
-use rand::seq::SliceRandom;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -124,15 +123,6 @@ async fn tile_dots(providers: &Providers, lat: f64, lng: f64) -> Arc<Vec<PanoDot
     dots
 }
 
-async fn tile_pano_ids(providers: &Providers, lat: f64, lng: f64) -> Vec<String> {
-    tile_dots(providers, lat, lng)
-        .await
-        .iter()
-        .filter(|dot| !dot.pano_id.is_empty())
-        .map(|dot| dot.pano_id.clone())
-        .collect()
-}
-
 /// Nearest panoramas in the sample's photometa tile. These are the red dots
 /// shown in the UI and can seed a walk when links are asymmetric, so the pano
 /// on the other side of a gap cannot be reached from the found one.
@@ -143,14 +133,29 @@ pub async fn nearby_pano_ids(
     limit: usize,
 ) -> Vec<String> {
     let tile = tile_dots(providers, lat, lng).await;
+    let distance = |dot: &PanoDot| (dot.lat - lat).powi(2) + (dot.lng - lng).powi(2);
     let mut dots: Vec<&PanoDot> = tile
         .iter()
         .filter(|dot| !dot.pano_id.is_empty())
         .collect();
+    // Only the nearest handful is needed, and this runs for every sample that
+    // lands on an already found panorama, so select instead of sorting the
+    // whole tile (which holds thousands of dots in a dense area). A few extra
+    // entries cover dots that repeat the same id.
+    let wanted = (limit * 6).min(dots.len());
+    if wanted == 0 {
+        return Vec::new();
+    }
+    dots.select_nth_unstable_by(wanted - 1, |a, b| {
+        distance(a)
+            .partial_cmp(&distance(b))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    dots.truncate(wanted);
     dots.sort_by(|a, b| {
-        let da = (a.lat - lat).powi(2) + (a.lng - lng).powi(2);
-        let db = (b.lat - lat).powi(2) + (b.lng - lng).powi(2);
-        da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+        distance(a)
+            .partial_cmp(&distance(b))
+            .unwrap_or(std::cmp::Ordering::Equal)
     });
     let mut seen = std::collections::HashSet::new();
     dots.into_iter()
@@ -177,17 +182,48 @@ pub async fn fetch_pano_dots(providers: &Providers, x: u32, y: u32) -> Vec<PanoD
 /// Pick a random panorama from the sample's tile. The tile only carries IDs,
 /// so the full record still comes from `GetMetadata`. Tiles without usable
 /// entries fall back to the spatial search in `fetch`.
+///
+/// A dense tile holds thousands of dots; sampling a few indices keeps this
+/// cheap instead of cloning every id and shuffling the whole list per sample.
+/// Ids this run has not resolved yet are tried first, since they are the ones
+/// that can still be new coverage.
 async fn zoom_search(providers: &Providers, lat: f64, lng: f64) -> Option<Pano> {
-    let mut ids = tile_pano_ids(providers, lat, lng).await;
-    if ids.is_empty() {
+    let tile = tile_dots(providers, lat, lng).await;
+    if tile.is_empty() {
         return None;
     }
-    ids.shuffle(&mut rand::thread_rng());
-    for id in ids.into_iter().take(ZOOM_METADATA_TRIES) {
-        if let Some(root) = metadata(providers, &id).await {
+    // A few extra picks give the uncached pass something to choose from.
+    const PICKS: usize = ZOOM_METADATA_TRIES * 4;
+    let mut fresh: Vec<&str> = Vec::new();
+    let mut cached: Vec<&str> = Vec::new();
+    for index in rand::seq::index::sample(&mut rand::thread_rng(), tile.len(), PICKS.min(tile.len()))
+    {
+        let id = tile[index].pano_id.as_str();
+        if id.is_empty() {
+            continue;
+        }
+        if providers.has_cached("google", id) {
+            cached.push(id);
+        } else {
+            fresh.push(id);
+        }
+    }
+
+    // One at a time: each lookup is a real request, and the first id almost
+    // always resolves. Firing the whole batch at once would multiply the
+    // request count for every sample.
+    for id in fresh.into_iter().take(ZOOM_METADATA_TRIES) {
+        if let Some(root) = metadata(providers, id).await {
             if let Some(pano) = parse_root(&root) {
                 return Some(pano);
             }
+        }
+    }
+    // Everything else in this tile was already resolved; reusing the cached
+    // record saves a request that would return the very same panorama.
+    for id in cached {
+        if let Some(pano) = providers.lookup_cached("google", id) {
+            return Some(pano);
         }
     }
     None

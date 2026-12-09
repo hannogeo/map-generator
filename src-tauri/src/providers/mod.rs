@@ -94,6 +94,13 @@ impl PanoRequest {
 }
 
 const CACHE_LIMIT: usize = 6000;
+/// Cap on real requests in flight, applied at the HTTP helpers below. The
+/// engine limits how many samples run at once, but one sample keeps up to 16
+/// metadata lookups open while it walks links, so the effective request count
+/// was an order of magnitude higher than the engine intended. The endpoint
+/// answers that with timeouts, and the retry path turns each timeout into even
+/// more requests.
+const MAX_REQUESTS: usize = 160;
 /// Photometa tiles are large (thousands of dots each). A long run over a big
 /// area touches far more z17 tiles than it needs at once, so the cache is
 /// bounded; without a cap it grew to hundreds of megabytes on big runs.
@@ -141,6 +148,8 @@ where
 
 pub struct Providers {
     pub client: reqwest::Client,
+    /// Permits for real HTTP requests; see `MAX_REQUESTS`.
+    requests: tokio::sync::Semaphore,
     cache: Mutex<HashMap<String, Pano>>,
     pub apple_tiles: Mutex<HashMap<(u32, u32), Arc<Vec<apple::AppleLocation>>>>,
     pub apple_tile_locks: TileLocks<(u32, u32)>,
@@ -154,7 +163,8 @@ pub struct Providers {
     pub asig_tiles: Mutex<HashMap<(u32, u32), Arc<Vec<asig::AsigFeature>>>>,
     pub vegbilder: Mutex<HashMap<String, Vec<vegbilder::VegbilderFeature>>>,
     /// Alpha channels of overlay tiles, keyed by `(variant, zoom, x, y)`.
-    pub line_tiles: Mutex<HashMap<(u8, u8, u32, u32), std::sync::Arc<Vec<u8>>>>,
+    /// One bit per pixel of the overlay alpha channel; see `tiles.rs`.
+    pub line_tiles: Mutex<HashMap<(u8, u8, u32, u32), std::sync::Arc<Vec<u64>>>>,
     /// One async lock per overlay tile for the same reason as the photometa
     /// tile locks above.
     pub line_tile_locks: TileLocks<(u8, u8, u32, u32)>,
@@ -184,6 +194,7 @@ impl Providers {
             .unwrap_or_default();
         Self {
             client,
+            requests: tokio::sync::Semaphore::new(MAX_REQUESTS),
             cache: Mutex::new(HashMap::new()),
             apple_tiles: Mutex::new(HashMap::new()),
             apple_tile_locks: Mutex::new(HashMap::new()),
@@ -234,6 +245,14 @@ impl Providers {
 
     pub fn lookup_cached(&self, provider: &str, id: &str) -> Option<Pano> {
         self.cache_get(provider, id)
+    }
+
+    /// Membership test without cloning the panorama record.
+    pub fn has_cached(&self, provider: &str, id: &str) -> bool {
+        self.cache
+            .lock()
+            .map(|cache| cache.contains_key(&format!("{provider}:{id}")))
+            .unwrap_or(false)
     }
 
     pub async fn fetch(&self, provider: &str, req: PanoRequest) -> FetchResult {
@@ -303,6 +322,7 @@ pub fn as_string(value: &Value) -> Option<String> {
 }
 
 pub async fn get_text(providers: &Providers, url: &str) -> Option<String> {
+    let _slot = providers.requests.acquire().await.ok();
     let response = providers.client.get(url).send().await.ok()?;
     if !response.status().is_success() {
         return None;
@@ -330,6 +350,7 @@ pub async fn get_bytes(
     url: &str,
     headers: &[(&str, &str)],
 ) -> Option<Vec<u8>> {
+    let _slot = providers.requests.acquire().await.ok();
     let mut request = providers.client.get(url);
     for (key, value) in headers {
         request = request.header(*key, *value);
@@ -347,6 +368,7 @@ pub async fn post_json(
     body: &str,
     headers: &[(&str, &str)],
 ) -> Option<Value> {
+    let _slot = providers.requests.acquire().await.ok();
     let mut request = providers.client.post(url).body(body.to_string());
     for (key, value) in headers {
         request = request.header(*key, *value);

@@ -8,6 +8,7 @@ use crate::dates::{
     month_end_ms, month_start_ms, parse_flexible_ms, parse_month, parse_month_year,
 };
 use crate::geo::{accepts_curve, random_in_range, LatLng, PolyRings};
+use crate::idset::IdSet;
 use crate::models::{Marker, MarkerExtra, Pano, Settings, TimeEntry};
 use crate::providers::{FetchResult, FetchStatus, PanoRequest, Providers};
 use crate::tiles::{has_blue_line_at, tile_color_matches};
@@ -15,7 +16,6 @@ use futures::stream::{FuturesUnordered, StreamExt};
 use rand::seq::SliceRandom;
 use std::collections::{HashSet, VecDeque};
 use std::future::Future;
-use std::sync::Mutex;
 use unicode_normalization::char::is_combining_mark;
 use unicode_normalization::UnicodeNormalization;
 
@@ -466,7 +466,7 @@ impl<'a> Filters<'a> {
         &self,
         lat: f64,
         lng: f64,
-        claimed: &Mutex<HashSet<String>>,
+        claimed: &IdSet,
         on_candidate: F,
     )
     where
@@ -688,7 +688,7 @@ impl<'a> Filters<'a> {
         res: &Pano,
         lat: f64,
         lng: f64,
-        claimed: &Mutex<HashSet<String>>,
+        claimed: &IdSet,
         starts: &mut Vec<(String, u32)>,
     ) {
         if !pano_is_claimed(claimed, &res.pano_id) {
@@ -960,7 +960,7 @@ impl<'a> Filters<'a> {
     async fn collect<F, Fut>(
         &self,
         starts: Vec<(String, u32)>,
-        claimed: &Mutex<HashSet<String>>,
+        claimed: &IdSet,
         on_candidate: F,
     ) -> Vec<Pano>
     where
@@ -976,7 +976,7 @@ impl<'a> Filters<'a> {
     async fn collect_streaming<F, Fut>(
         &self,
         starts: Vec<(String, u32)>,
-        claimed: &Mutex<HashSet<String>>,
+        claimed: &IdSet,
         on_candidate: F,
     ) where
         F: FnMut(Pano) -> Fut,
@@ -988,7 +988,7 @@ impl<'a> Filters<'a> {
     async fn walk<F, Fut>(
         &self,
         starts: Vec<(String, u32)>,
-        claimed: &Mutex<HashSet<String>>,
+        claimed: &IdSet,
         mut on_candidate: F,
         keep: bool,
     ) -> Vec<Pano>
@@ -1005,6 +1005,8 @@ impl<'a> Filters<'a> {
         }
 
         let mut out: Vec<Pano> = Vec::new();
+        // Only the batch callers need this: every id is claimed once before it
+        // is fetched, so a walk cannot resolve the same panorama twice.
         let mut out_ids: HashSet<String> = HashSet::new();
         let mut in_flight = FuturesUnordered::new();
 
@@ -1073,7 +1075,13 @@ impl<'a> Filters<'a> {
                 }
             }
 
-            if good && out_ids.insert(pano.pano_id.clone()) {
+            if good {
+                // Streaming consumers dedupe themselves, so the id set (and the
+                // String it allocates for every accepted panorama) is only
+                // needed by the batch collectors.
+                if keep && !out_ids.insert(pano.pano_id.clone()) {
+                    continue;
+                }
                 if keep {
                     out.push(pano.clone());
                 }
@@ -1238,37 +1246,29 @@ impl<'a> Filters<'a> {
     }
 }
 
-fn pano_is_claimed(claimed: &Mutex<HashSet<String>>, id: &str) -> bool {
-    claimed
-        .lock()
-        .map(|claimed| claimed.contains(id))
-        .unwrap_or(false)
+fn pano_is_claimed(claimed: &IdSet, id: &str) -> bool {
+    claimed.contains(id)
 }
 
-fn claim_pano(claimed: &Mutex<HashSet<String>>, id: &str) -> bool {
+fn claim_pano(claimed: &IdSet, id: &str) -> bool {
     if id.is_empty() {
         return false;
     }
-    claimed
-        .lock()
-        .map(|mut claimed| claimed.insert(id.to_string()))
-        .unwrap_or(false)
+    claimed.insert(id)
 }
 
 /// Frees an id whose metadata could not be fetched, so a later sample can
 /// still walk into that branch.
-fn unclaim_pano(claimed: &Mutex<HashSet<String>>, id: &str) {
+fn unclaim_pano(claimed: &IdSet, id: &str) {
     if id.is_empty() {
         return;
     }
-    if let Ok(mut claimed) = claimed.lock() {
-        claimed.remove(id);
-    }
+    claimed.remove(id);
 }
 
 fn enqueue(
     queue: &mut VecDeque<(String, u32)>,
-    claimed: &Mutex<HashSet<String>>,
+    claimed: &IdSet,
     id: &str,
     depth: u32,
     max_depth: u32,
@@ -1526,7 +1526,7 @@ mod tests {
 
     #[test]
     fn claimed_locations_end_walks() {
-        let claimed = Mutex::new(HashSet::from(["existing".to_string()]));
+        let claimed = IdSet::from_ids(["existing"]);
         let mut queue = VecDeque::new();
 
         enqueue(&mut queue, &claimed, "existing", 1, 2);
@@ -1581,10 +1581,7 @@ mod tests {
             providers.cache_pano(pano);
         }
 
-        let claimed = Mutex::new(HashSet::from([
-            existing.to_string(),
-            other_existing.to_string(),
-        ]));
+        let claimed = IdSet::from_ids([existing, other_existing]);
         let root = providers
             .lookup_cached("google", existing)
             .expect("cached root");
@@ -1631,11 +1628,11 @@ mod tests {
 
     #[test]
     fn failed_metadata_frees_the_claim() {
-        let claimed = Mutex::new(HashSet::from(["stale".to_string()]));
+        let claimed = IdSet::from_ids(["stale"]);
         unclaim_pano(&claimed, "stale");
-        assert!(claimed.lock().unwrap().is_empty());
+        assert!(claimed.is_empty());
         unclaim_pano(&claimed, "");
-        assert!(claimed.lock().unwrap().is_empty());
+        assert!(claimed.is_empty());
     }
 
     /// The fixed look-ahead must cross a few rejected captures; otherwise a
@@ -1673,7 +1670,7 @@ mod tests {
         providers.cache_pano(pano(rejected[2], &[accepted], 0));
         providers.cache_pano(pano(accepted, &[], 8192));
 
-        let claimed = Mutex::new(HashSet::new());
+        let claimed = IdSet::new();
         let found = filters
             .collect(vec![(rejected[0].to_string(), 1)], &claimed, |_| async { true })
             .await;

@@ -18,7 +18,34 @@ use std::time::Duration;
 
 const TILE_SIZE: i64 = 256;
 const MASK_MAX_TILES: i64 = 5;
-const MAX_CACHED_TILES: usize = 256;
+const TILE_PIXELS: usize = (TILE_SIZE * TILE_SIZE) as usize;
+const TILE_WORDS: usize = TILE_PIXELS / 64;
+/// A tile is stored as one bit per pixel: 8 KiB instead of 64 KiB of alpha
+/// bytes. A long run over a whole country touches far more zoom 12 tiles than
+/// used to fit, and every miss costs a download plus a decode, so the smaller
+/// representation buys 4× the tile cache for a quarter of the memory.
+const MAX_CACHED_TILES: usize = 1024;
+
+fn set_pixel_bit(bits: &mut [u64], index: usize) {
+    bits[index / 64] |= 1 << (index % 64);
+}
+
+fn pixel_bit(bits: &[u64], index: usize) -> bool {
+    bits.get(index / 64)
+        .map(|word| word & (1 << (index % 64)) != 0)
+        .unwrap_or(false)
+}
+
+/// Coverage bits of a 256×256 overlay tile, row major.
+fn mask_from_image(image: &RgbaImage) -> Vec<u64> {
+    let mut bits = vec![0u64; TILE_WORDS];
+    for (index, pixel) in image.pixels().enumerate() {
+        if pixel[3] > 0 {
+            set_pixel_bit(&mut bits, index);
+        }
+    }
+    bits
+}
 
 fn thin_url(x: i64, y: i64, z: u32) -> String {
     format!(
@@ -50,7 +77,7 @@ async fn decode_rgba(bytes: &[u8]) -> Option<RgbaImage> {
 fn cached_overlay(
     providers: &Providers,
     key: (u8, u8, u32, u32),
-) -> Option<Arc<Vec<u8>>> {
+) -> Option<Arc<Vec<u64>>> {
     providers.line_tiles.lock().ok()?.get(&key).cloned()
 }
 
@@ -62,7 +89,7 @@ async fn overlay_tile(
     x: i64,
     y: i64,
     url: String,
-) -> Option<Arc<Vec<u8>>> {
+) -> Option<Arc<Vec<u64>>> {
     let span = 1i64 << z;
     let key = (
         variant,
@@ -87,17 +114,13 @@ async fn overlay_tile(
 
     let bytes = get_bytes(providers, &url, &[]).await?;
     let image = decode_rgba(&bytes).await?;
-
-    let mut alpha = Vec::with_capacity((TILE_SIZE * TILE_SIZE) as usize);
-    if image.width() == TILE_SIZE as u32 && image.height() == TILE_SIZE as u32 {
-        alpha.extend(image.pixels().map(|pixel| pixel[3]));
+    let resized = if image.width() == TILE_SIZE as u32 && image.height() == TILE_SIZE as u32 {
+        image
     } else {
-        let resized =
-            image::imageops::resize(&image, TILE_SIZE as u32, TILE_SIZE as u32, FilterType::Triangle);
-        alpha.extend(resized.pixels().map(|pixel| pixel[3]));
-    }
+        image::imageops::resize(&image, TILE_SIZE as u32, TILE_SIZE as u32, FilterType::Triangle)
+    };
 
-    let tile = Arc::new(alpha);
+    let tile = Arc::new(mask_from_image(&resized));
     if let Ok(mut cache) = providers.line_tiles.lock() {
         // Dropping everything at the cap evicted the tiles the running samples
         // were about to use, so they were downloaded and decoded again.
@@ -130,7 +153,7 @@ pub async fn has_blue_line_at(providers: &Providers, lat: f64, lng: f64) -> bool
     };
     let ix = pixel_x.rem_euclid(TILE_SIZE) as usize;
     let iy = pixel_y.rem_euclid(TILE_SIZE) as usize;
-    tile.get(iy * TILE_SIZE as usize + ix).copied().unwrap_or(0) > 0
+    pixel_bit(&tile, iy * TILE_SIZE as usize + ix)
 }
 
 fn lat_lng_to_tile(lat: f64, lng: f64, zoom: u32) -> (i64, i64) {
@@ -181,8 +204,9 @@ impl BlueLineMask {
             for y in 0..TILE_SIZE as usize {
                 let source = y * TILE_SIZE as usize;
                 let target = (row * TILE_SIZE as usize + y) * width + col * TILE_SIZE as usize;
-                alpha[target..target + TILE_SIZE as usize]
-                    .copy_from_slice(&tile[source..source + TILE_SIZE as usize]);
+                for x in 0..TILE_SIZE as usize {
+                    alpha[target + x] = u8::from(pixel_bit(&tile, source + x));
+                }
             }
         }
 
@@ -371,6 +395,19 @@ fn parse_rgb(color: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mask_keeps_alpha_as_bits() {
+        let mut image = RgbaImage::new(TILE_SIZE as u32, TILE_SIZE as u32);
+        image.put_pixel(0, 0, image::Rgba([0, 0, 0, 255]));
+        image.put_pixel(255, 255, image::Rgba([0, 0, 0, 1]));
+        let bits = mask_from_image(&image);
+        assert_eq!(bits.len(), TILE_WORDS);
+        assert!(pixel_bit(&bits, 0));
+        assert!(pixel_bit(&bits, TILE_PIXELS - 1));
+        assert!(!pixel_bit(&bits, 1));
+        assert!(!pixel_bit(&bits, TILE_PIXELS - 2));
+    }
 
     #[test]
     fn parses_rgb_colors() {

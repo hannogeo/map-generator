@@ -3,6 +3,7 @@ pub mod dates;
 pub mod engine;
 pub mod filters;
 pub mod geo;
+pub mod idset;
 pub mod land;
 pub mod models;
 pub mod protobuf;

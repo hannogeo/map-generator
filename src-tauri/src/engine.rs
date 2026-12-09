@@ -11,6 +11,7 @@
 
 use crate::filters::Filters;
 use crate::geo::{distance_between, GridGenerator, LatLng, PolyRings};
+use crate::idset::IdSet;
 use crate::land::is_land_near;
 use crate::models::{
     Goals, LocationEvent, Marker, PolygonDoneEvent, PolygonInput, Settings,
@@ -20,7 +21,7 @@ use crate::reports::update_report;
 use crate::tiles::BlueLineMask;
 use futures::stream::{FuturesUnordered, StreamExt};
 use futures::FutureExt;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -49,10 +50,10 @@ struct RunContext {
     settings: Arc<Settings>,
     providers: Arc<Providers>,
     /// Panorama ids already taken (globally unique across polygons).
-    seen: Mutex<HashSet<String>>,
+    seen: IdSet,
     /// Every id visited or claimed by a walk. Seeded with `seen` so a walk
     /// stops when it reaches an existing location instead of walking past it.
-    claimed: Mutex<HashSet<String>>,
+    claimed: IdSet,
     /// Markers found per polygon id, this run included.
     counts: Mutex<HashMap<String, usize>>,
     /// Live goals per polygon id, shared with the `update_goals` command.
@@ -149,7 +150,8 @@ async fn run_inner(
     let start = Instant::now();
 
     let mut counts = HashMap::new();
-    let mut seen = HashSet::new();
+    let seen = IdSet::new();
+
     let mut runtimes: Vec<Arc<PolyRuntime>> = Vec::new();
 
     for polygon in &polygons {
@@ -158,7 +160,7 @@ async fn run_inner(
         };
         counts.insert(polygon.id.clone(), polygon.found.len());
         for marker in &polygon.found {
-            seen.insert(marker.pano_id.clone());
+            seen.insert(&marker.pano_id);
         }
         let found_points = if settings.find_regions {
             polygon
@@ -196,13 +198,13 @@ async fn run_inner(
     }
     .max(1);
 
-    let claimed = Mutex::new(seen.clone());
+    let claimed = seen.clone();
     let ctx = Arc::new(RunContext {
         app,
         tab_id,
         settings,
         providers,
-        seen: Mutex::new(seen),
+        seen,
         claimed,
         counts: Mutex::new(counts),
         goals,
@@ -457,13 +459,14 @@ async fn process_sample(ctx: &RunContext, poly: &PolyRuntime, point: LatLng) {
                 if ctx.stop.load(Ordering::Relaxed) {
                     return false;
                 }
-                {
-                    let Ok(mut seen) = ctx.seen.lock() else {
-                        return true;
-                    };
-                    if !seen.insert(pano.pano_id.clone()) {
-                        return true;
-                    }
+                if !ctx.seen.insert(&pano.pano_id) {
+                    return true;
+                }
+                // Another generator may have reached the goal while this walk
+                // was running. Building a marker does a blue line tile check or
+                // a history lookup, so skip that work when it would be dropped.
+                if found_count(ctx, &poly.id) >= needed {
+                    return false;
                 }
                 let marker = filters.build_marker(&pano).await;
                 try_add_marker(ctx, poly, needed, marker).await.is_some()
@@ -487,15 +490,20 @@ async fn try_add_marker(
         }
         *entry += 1;
         let found_len = *entry;
-        let all_complete = ctx
-            .goals
-            .lock()
-            .map(|goals| {
-                goals
-                    .iter()
-                    .all(|(id, need)| counts.get(id).copied().unwrap_or(0) >= *need)
-            })
-            .unwrap_or(false);
+        // Scanning every goal for every marker is only worth it when an
+        // "all polygons complete" notification is actually requested.
+        let wants_all = ctx.settings.notification.enabled
+            && ctx.settings.notification.all_polygons_complete;
+        let all_complete = wants_all
+            && ctx
+                .goals
+                .lock()
+                .map(|goals| {
+                    goals
+                        .iter()
+                        .all(|(id, need)| counts.get(id).copied().unwrap_or(0) >= *need)
+                })
+                .unwrap_or(false);
         (found_len, all_complete)
     };
 

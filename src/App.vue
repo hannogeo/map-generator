@@ -994,8 +994,8 @@ function rebuildMapForActiveTab() {
   }
   for (const marker of markers.value) {
     seenMarkers.add(`${marker.panoId ?? ''}|${marker.source ?? ''}`)
-    addMarkerToMap(marker)
   }
+  buildMarkerLayers()
   refreshCountryStyles()
   setBase(settings.value.mapTheme || 'default')
   applyCoverage()
@@ -1219,6 +1219,8 @@ let coverageLayer: L.TileLayer | null = null
 // base cache no longer used
 const markerLayers: Array<{ marker: MarkerRecord; layer: L.CircleMarker }> = []
 const panoDotTiles = new Map<string, PanoDotTile['dots']>()
+/** Bounded so panning across a country does not keep every tile's dots forever. */
+const PANO_DOT_TILE_LIMIT = 256
 const panoDotFetching = new Set<string>()
 const seenMarkers = new Set<string>()
 
@@ -1462,7 +1464,7 @@ onMounted(async () => {
     tMarkers.push(marker)
     polygon.found.push(marker)
     if (isActive) {
-      addMarkerToMap(marker)
+      if (markersVisible.value) addMarkerToMap(marker)
       setProgressStatus(`${polygon.name}: ${polygon.found.length}/${polygon.nbNeeded}`)
       persistTabs()
     } else {
@@ -1769,6 +1771,7 @@ function onProviderChange() {
 function toggleMarkerLayer() {
   if (!map) return
   if (markersVisible.value) {
+    buildMarkerLayers()
     if (settings.value.markers.cluster) {
       clusterLayer.addTo(map)
       rebuildClusters()
@@ -1778,6 +1781,10 @@ function toggleMarkerLayer() {
   } else {
     map.removeLayer(markerLayer)
     clusterLayer.clearLayers()
+    // Free the layers instead of just hiding them: a six figure run would
+    // otherwise keep every Leaflet marker alive while the pins are off.
+    markerLayers.length = 0
+    markerLayer.clearLayers()
     removeEmptyMarkerRenderer()
   }
   // Pano dots are independent of markers visibility
@@ -2410,12 +2417,16 @@ function scheduleClusterRebuild() {
   if (!map || !settings.value.markers.cluster) return
   clusterDirty = true
   if (clusterTimer) return
+  // A rebuild projects every marker, so a long run would spend a growing share
+  // of the main thread redrawing cluster counts that nobody can read at that
+  // rate. Big lists get a slower refresh, which is still live enough to watch.
+  const delay = markerLayers.length > 20000 ? 500 : 120
   clusterTimer = window.setTimeout(() => {
     clusterTimer = undefined
     if (!clusterDirty) return
     clusterDirty = false
     rebuildClusters()
-  }, 120)
+  }, delay)
 }
 
 function cancelClusterRebuild() {
@@ -2439,6 +2450,16 @@ function addMarkerToMap(marker: MarkerRecord) {
   markerLayers.push({ marker, layer })
   if (settings.value.markers.cluster) scheduleClusterRebuild()
   else if (markerVisible(marker)) layer.addTo(markerLayer)
+}
+
+/**
+ * Pins hidden: locations are still recorded for export, but no Leaflet layer is
+ * allocated for them. Long runs reach six figures, and the layers are rebuilt
+ * in one pass when the pins are switched back on.
+ */
+function buildMarkerLayers() {
+  if (!markersVisible.value || markerLayers.length) return
+  for (const marker of markers.value) addMarkerToMap(marker)
 }
 
 function removeMarkerRecord(marker: MarkerRecord) {
@@ -2478,6 +2499,7 @@ function removeMarkerRecords(list: MarkerRecord[]) {
 }
 
 function refreshMarkerVisibility() {
+  buildMarkerLayers()
   if (settings.value.markers.cluster) {
     scheduleClusterRebuild()
   } else {
@@ -2493,6 +2515,17 @@ function refreshMarkerVisibility() {
 
 function panoTileKey(tile: { x: number; y: number }) {
   return `${tile.x},${tile.y}`
+}
+
+/** Re-inserting on write keeps `panoDotTiles` in least-recently-added order. */
+function setPanoDotTile(key: string, dots: PanoDotTile['dots']) {
+  if (panoDotTiles.has(key)) panoDotTiles.delete(key)
+  panoDotTiles.set(key, dots)
+  while (panoDotTiles.size > PANO_DOT_TILE_LIMIT) {
+    const oldest = panoDotTiles.keys().next()
+    if (oldest.done) break
+    panoDotTiles.delete(oldest.value)
+  }
 }
 
 function panoTileFor(lat: number, lng: number) {
@@ -2560,11 +2593,11 @@ function refreshPanoDots() {
     void invoke<PanoDotTile[]>('fetch_pano_dots', {
       tiles: pending.map(tile => [tile.x, tile.y]),
     }).then(result => {
-      for (const tile of result) panoDotTiles.set(panoTileKey(tile), tile.dots)
+      for (const tile of result) setPanoDotTile(panoTileKey(tile), tile.dots)
       pending.forEach(tile => {
         const key = panoTileKey(tile)
         panoDotFetching.delete(key)
-        if (!panoDotTiles.has(key)) panoDotTiles.set(key, [])
+        if (!panoDotTiles.has(key)) setPanoDotTile(key, [])
       })
       drawPanoDots()
     }).catch(error => {
@@ -2572,7 +2605,7 @@ function refreshPanoDots() {
       pending.forEach(tile => {
         const key = panoTileKey(tile)
         panoDotFetching.delete(key)
-        if (!panoDotTiles.has(key)) panoDotTiles.set(key, [])
+        if (!panoDotTiles.has(key)) setPanoDotTile(key, [])
       })
       drawPanoDots()
     })
