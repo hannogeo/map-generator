@@ -60,6 +60,11 @@ struct RunContext {
     goals: Goals,
     start: Instant,
     semaphore: Semaphore,
+    /// Upper bound on samples one generator may keep in flight. The "Speed"
+    /// setting is per generator, so with several polygons the generators of
+    /// the first polygon used to queue ahead of everyone else and take the
+    /// whole budget; this divides it between them instead.
+    samples_per_generator: usize,
     stop: Arc<AtomicBool>,
 }
 
@@ -198,6 +203,12 @@ async fn run_inner(
     }
     .max(1);
 
+    // Every polygon starts all of its generators at once and they all draw
+    // from the same budget. Dividing it keeps every polygon moving; a single
+    // polygon still gets the whole ceiling, just spread over its generators.
+    let generator_count = runtimes.len().max(1).saturating_mul(per_polygon);
+    let samples_per_generator = budget_per_generator(limit, generator_count);
+
     let claimed = seen.clone();
     let ctx = Arc::new(RunContext {
         app,
@@ -210,6 +221,7 @@ async fn run_inner(
         goals,
         start,
         semaphore: Semaphore::new(limit),
+        samples_per_generator,
         stop,
     });
 
@@ -248,7 +260,10 @@ async fn run_one(ctx: Arc<RunContext>, poly: Arc<PolyRuntime>) {
     let target = if settings.find_regions {
         1
     } else {
-        settings.speed.clamp(1, MAX_PER_GENERATOR)
+        settings
+            .speed
+            .clamp(1, MAX_PER_GENERATOR)
+            .min(ctx.samples_per_generator)
     };
 
     if ctx.stop.load(Ordering::Relaxed) {
@@ -394,6 +409,13 @@ async fn run_one(ctx: Arc<RunContext>, poly: Arc<PolyRuntime>) {
             },
         );
     }
+}
+
+/// Ceiling division: a budget smaller than the number of generators still
+/// leaves each of them one sample, and the shared semaphore keeps the total
+/// at the limit either way.
+fn budget_per_generator(limit: usize, generators: usize) -> usize {
+    limit.div_ceil(generators.max(1)).max(1)
 }
 
 fn found_count(ctx: &RunContext, polygon_id: &str) -> usize {
@@ -628,5 +650,26 @@ async fn send_notification(
                 .send()
                 .await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::budget_per_generator;
+
+    #[test]
+    fn budget_is_split_between_all_generators() {
+        // Eleven polygons with five generators each: every one of them must
+        // get slots, instead of the first polygon queueing for the whole run.
+        assert_eq!(budget_per_generator(128, 55), 3);
+        assert_eq!(budget_per_generator(128, 5), 26);
+        assert_eq!(budget_per_generator(128, 1), 128);
+    }
+
+    #[test]
+    fn budget_never_drops_below_one_sample() {
+        assert_eq!(budget_per_generator(1, 55), 1);
+        assert_eq!(budget_per_generator(20, 40), 1);
+        assert_eq!(budget_per_generator(4, 0), 4);
     }
 }

@@ -11,8 +11,6 @@ const ENDPOINT: &str = "https://t.ssl.ak.tiles.virtualearth.net/tiles/cmd/Street
 async fn bing_json(providers: &Providers, url: &str) -> Option<Value> {
     // Bing answers with gzip framing that occasionally trips decoders; asking
     // for identity keeps the JSON parse reliable (same trick as the reference).
-    // Count this against the shared request cap like the other providers.
-    let _slot = providers.requests.acquire().await.ok();
     let response = providers
         .client
         .get(url)
