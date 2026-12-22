@@ -18,6 +18,7 @@ const menu = ref<HTMLElement | null>(null)
 const open = ref(false)
 const focusedIndex = ref(0)
 const menuStyle = ref<Record<string, string>>({})
+let placeFrame = 0
 
 const selected = computed(() => props.options.find(option => option.value === props.modelValue))
 const enabledIndexes = computed(() => props.options
@@ -32,19 +33,25 @@ async function show() {
     ? selectedIndex
     : enabledIndexes.value[0]
   window.addEventListener('pointerdown', onOutsidePointer, true)
-  window.addEventListener('scroll', placeMenu, true)
-  window.addEventListener('resize', placeMenu)
+  window.addEventListener('scroll', onScroll, true)
+  window.addEventListener('resize', onResize)
   await nextTick()
   root.value?.focus()
   placeMenu()
+  await nextTick()
+  ensureFocusedVisible()
 }
 
 function close() {
   if (!open.value) return
   open.value = false
+  if (placeFrame) {
+    cancelAnimationFrame(placeFrame)
+    placeFrame = 0
+  }
   window.removeEventListener('pointerdown', onOutsidePointer, true)
-  window.removeEventListener('scroll', placeMenu, true)
-  window.removeEventListener('resize', placeMenu)
+  window.removeEventListener('scroll', onScroll, true)
+  window.removeEventListener('resize', onResize)
 }
 
 function toggle() {
@@ -63,12 +70,33 @@ function onOutsidePointer(event: PointerEvent) {
   if (root.value && !root.value.contains(event.target as Node)) close()
 }
 
+function onScroll(event: Event) {
+  // Scrolling the option list itself must not restyle and re-render the whole
+  // menu on every scroll tick; the browser already scrolls that element.
+  const target = event.target
+  if (target instanceof Node && menu.value?.contains(target)) return
+  schedulePlaceMenu()
+}
+
+function onResize() {
+  schedulePlaceMenu()
+}
+
+function schedulePlaceMenu() {
+  if (placeFrame) return
+  placeFrame = requestAnimationFrame(() => {
+    placeFrame = 0
+    if (open.value) placeMenu()
+  })
+}
+
 function moveFocus(delta: number) {
   const indexes = enabledIndexes.value
   if (!indexes.length) return
   const current = indexes.indexOf(focusedIndex.value)
   const next = (current + delta + indexes.length) % indexes.length
   focusedIndex.value = indexes[next]
+  ensureFocusedVisible()
 }
 
 function onKeydown(event: KeyboardEvent) {
@@ -94,21 +122,41 @@ function onKeydown(event: KeyboardEvent) {
   }
 }
 
+function ensureFocusedVisible() {
+  const menuEl = menu.value
+  if (!menuEl) return
+  const optionEl = menuEl.querySelectorAll<HTMLElement>('.app-select-option')[focusedIndex.value]
+  if (!optionEl) return
+  const menuRect = menuEl.getBoundingClientRect()
+  const optionRect = optionEl.getBoundingClientRect()
+  if (optionRect.top < menuRect.top) {
+    menuEl.scrollTop -= menuRect.top - optionRect.top
+  } else if (optionRect.bottom > menuRect.bottom) {
+    menuEl.scrollTop += optionRect.bottom - menuRect.bottom
+  }
+}
+
 function placeMenu() {
   const rootEl = root.value
   if (!rootEl || !menu.value) return
   const rect = rootEl.getBoundingClientRect()
   const edge = 8
+  // Fit all 12 months (and a similar short list) without scrolling when there
+  // is room, while long lists stay compact and scroll.
+  const desired = Math.min(320, props.options.length * 26 + 2)
   const below = window.innerHeight - rect.bottom - edge
   const above = rect.top - edge
-  const openUp = below < 180 && above > below
+  const openUp = below < desired && above > below
   const available = openUp ? above : below
-
-  menuStyle.value = {
-    maxHeight: `${Math.max(80, Math.min(240, available))}px`,
-    top: openUp ? 'auto' : 'calc(100% + 1px)',
-    bottom: openUp ? 'calc(100% + 1px)' : 'auto',
-  }
+  const maxHeight = `${Math.max(80, Math.min(desired, available))}px`
+  const top = openUp ? 'auto' : 'calc(100% + 1px)'
+  const bottom = openUp ? 'calc(100% + 1px)' : 'auto'
+  if (
+    menuStyle.value.maxHeight === maxHeight
+    && menuStyle.value.top === top
+    && menuStyle.value.bottom === bottom
+  ) return
+  menuStyle.value = { maxHeight, top, bottom }
 }
 
 onBeforeUnmount(close)

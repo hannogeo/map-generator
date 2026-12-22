@@ -308,6 +308,16 @@ async fn spatial_search(
     }
 }
 
+fn search_selectors(official_only: bool) -> Value {
+    if official_only {
+        json!([[[2, 1, 2]]])
+    } else {
+        // Type 2 is official coverage; 3 and 10 surface unofficial
+        // photospheres and user-contributed imagery.
+        json!([[[2, 1, 2], [3, 1, 2], [10, 1, 2]]])
+    }
+}
+
 async fn search(
     providers: &Providers,
     lat: f64,
@@ -316,6 +326,7 @@ async fn search(
     official_only: bool,
 ) -> Option<Value> {
     let source = if official_only { 1 } else { 2 };
+    let selectors = search_selectors(official_only);
     let radius = if radius > 0.0 { radius } else { 50.0 };
     let payload = json!([
         ["apiv3", null, null, null, "US", null, null, null, null, null, [[0]]],
@@ -331,7 +342,7 @@ async fn search(
             null,
             [source],
             null,
-            [[[2, 1, 2]]]
+            selectors
         ],
         [[1, 2, 3, 4, 8, 6]]
     ]);
@@ -389,6 +400,27 @@ async fn metadata(providers: &Providers, pano: &str) -> Option<Value> {
         None
     } else {
         Some(root.clone())
+    }
+}
+
+/// Google's RPC responses carry the copyright line and, for unofficial
+/// photospheres, the contributor's display name in a separate block. Both
+/// official coverage (`© 2026 Google`) and user coverage use the same layout,
+/// so expose the real author in the provider-neutral `copyright` field instead
+/// of a hardcoded Google string.
+fn parse_copyright(root: &Value) -> Option<String> {
+    let contributor = as_str(idx(idx(idx(idx(idx(root, 4), 1), 0), 0), 0));
+    if let Some(name) = contributor {
+        let name = name.trim();
+        if !name.is_empty() {
+            return Some(format!("© {name}"));
+        }
+    }
+    let text = as_str(idx(idx(idx(idx(idx(root, 4), 0), 0), 0), 0))?.trim();
+    if text.is_empty() {
+        None
+    } else {
+        Some(text.to_string())
     }
 }
 
@@ -529,7 +561,7 @@ fn parse_root(root: &Value) -> Option<Pano> {
         description,
         short_description: short_desc_raw.map(|s| s.to_string()),
         image_date,
-        copyright: Some("© Google".to_string()),
+        copyright: parse_copyright(root),
         service,
         altitude,
         world_width,
@@ -617,6 +649,59 @@ mod tests {
             let pano = parse_root(&root_with_country(code)).expect("parsed");
             assert_eq!(pano.country.as_deref(), Some(code));
         }
+    }
+
+    #[test]
+    fn parses_official_and_unofficial_google_authors() {
+        let mut official = root_with_country("US");
+        official[4] = json!([[[["© 2026 Google"]]]]);
+        let pano = parse_root(&official).expect("official parsed");
+        assert_eq!(pano.copyright.as_deref(), Some("© 2026 Google"));
+
+        let mut unofficial = root_with_country("US");
+        unofficial[4] = json!([
+            [[["Images may be subject to copyright.", "en"]]],
+            [[["Brian Meise"], "//maps.google.com/maps/contrib/1", "//lh3.example/a", null, null, "1"]]
+        ]);
+        let pano = parse_root(&unofficial).expect("unofficial parsed");
+        assert_eq!(pano.copyright.as_deref(), Some("© Brian Meise"));
+    }
+
+    #[test]
+    fn parses_unofficial_photosphere_search_result() {
+        let root = json!([
+            null,
+            [10, "CIHM0ogKEICAgICMxpGGxgE"],
+            [10, 2, [2736, 5472], null, null, null, null, null, "CIHM0ogKEICAgICMxpGGxgE"],
+            [],
+            [
+                [[["Images may be subject to copyright.", "en"]]],
+                [[["Vicent"], "//maps.google.com/maps/contrib/1", null, null, null, "1"]]
+            ],
+            [[[1], [[null, null, -13.869, -71.303], null, [0, 90, 0]]], null, []],
+            [2, 1, null, null, null, [null, null, "photos:street_view_android", [6, 7, 4, 1, 3]], null, [2019, 10, 5]]
+        ]);
+        let pano = parse_root(&root).expect("unofficial search result parsed");
+        assert_eq!(pano.pano_id, "CIHM0ogKEICAgICMxpGGxgE");
+        assert_eq!(pano.image_date.as_deref(), Some("2019-10"));
+        assert_eq!(pano.copyright.as_deref(), Some("© Vicent"));
+        assert_eq!(pano.world_height, 2736);
+        assert!(pano.is_photosphere());
+    }
+
+    #[test]
+    fn unofficial_search_also_requests_user_imagery() {
+        assert_eq!(search_selectors(true), json!([[[2, 1, 2]]]));
+        let selectors = search_selectors(false);
+        let types: Vec<i64> = selectors[0]
+            .as_array()
+            .expect("selector list")
+            .iter()
+            .filter_map(|entry| entry[0].as_i64())
+            .collect();
+        assert!(types.contains(&2));
+        assert!(types.contains(&3));
+        assert!(types.contains(&10));
     }
 
     #[test]

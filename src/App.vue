@@ -291,11 +291,11 @@
         <details class="section" :open="openSections.coverage" @toggle="onSectionToggle('coverage', $event)">
           <summary>Coverage settings</summary>
           <div class="body">
-            <label class="check"><input type="checkbox" v-model="settings.rejectUnofficial" /> Reject unofficial</label>
-            <label class="check" v-if="!settings.rejectUnofficial && !settings.rejectOfficial">
+            <label class="check" v-if="!settings.rejectOfficial"><input type="checkbox" v-model="settings.rejectUnofficial" /> Reject unofficial</label>
+            <label class="check" v-if="!settings.rejectUnofficial">
               <input type="checkbox" v-model="settings.findByAuthor.enabled" /> Find by author
             </label>
-            <div class="nested" v-if="settings.findByAuthor.enabled && !settings.rejectUnofficial && !settings.rejectOfficial">
+            <div class="nested" v-if="settings.findByAuthor.enabled && !settings.rejectUnofficial">
               <div class="field">
                 <span>Include / exclude</span>
                 <AppSelect v-model="settings.findByAuthor.filterType" :options="filterTypeOptions" aria-label="Author filter type" />
@@ -1306,6 +1306,12 @@ const countryMatches = computed(() => {
 })
 
 watch(settings, value => { saveSettings(value); persistTabs() }, { deep: true })
+watch(() => settings.value.rejectOfficial, enabled => {
+  if (!enabled) return
+  if (settings.value.rejectUnofficial) settings.value.rejectUnofficial = false
+  // The month filter is hidden while finding unofficial coverage.
+  if (settings.value.selectMonths) settings.value.selectMonths = false
+}, { immediate: true })
 watch(() => settings.value.markers.cluster, enabled => {
   if (!map || !clusterLayer) return
   cancelClusterRebuild()

@@ -438,6 +438,7 @@ section[id] { scroll-margin-top: 80px; }
 }
 
 /* FAQ */
+#faq { -webkit-user-select: none; user-select: none; }
 .faq { max-width: 820px; }
 .faq details { border-top: 1px solid var(--line-soft); }
 .faq details:last-child { border-bottom: 1px solid var(--line-soft); }
@@ -469,6 +470,20 @@ section[id] { scroll-margin-top: 80px; }
 .footer-links { display: flex; flex-wrap: wrap; gap: 22px; font-size: 13px; }
 .footer-links a { color: var(--muted); }
 .footer-links a:hover { color: var(--ink); }
+
+/* Rare, faint easter egg */
+.easter-egg {
+  position: fixed; z-index: 40; top: 0; left: 0;
+  pointer-events: none; user-select: none; -webkit-user-select: none;
+  opacity: 0; border-radius: 5px; overflow: hidden;
+  transform: translate3d(var(--egg-x, 0px), var(--egg-y, 0px), 0) rotate(var(--egg-r, 0deg));
+  transition: opacity 1.4s ease;
+  will-change: opacity;
+}
+.easter-egg.show {
+  opacity: var(--egg-o, 0.15);
+}
+.easter-egg video, .easter-egg img { display: block; width: 100%; height: auto; }
 
 /* Motion */
 @keyframes spin { to { transform: rotate(360deg); } }

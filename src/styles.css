@@ -421,7 +421,7 @@ button.icon.danger:hover:not(:disabled) { color: #ff9a9a; }
 }
 .app-select-menu {
   position: absolute; z-index: 10000; left: -1px; right: -1px;
-  top: calc(100% + 1px); overflow-y: auto; padding: 0;
+  top: calc(100% + 1px); overflow-y: auto; overscroll-behavior: contain; padding: 0;
   box-sizing: border-box; background: #0f1216;
   border: 1px solid var(--border); border-radius: 3px;
   box-shadow: 0 4px 12px #0008;
