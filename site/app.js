@@ -276,4 +276,121 @@
       if (run) run(el);
     });
   }
+
+  /* Rare, faint easter egg: a small looping clip fades in at an edge now and then. */
+  function startEasterEgg() {
+    if (reduceMotion) return;
+
+    const clips = [
+      { src: 'assets/easter-egg-1.mp4', width: 240, height: 426, kind: 'video' },
+      { src: 'assets/easter-egg-2.mp4', width: 426, height: 240, kind: 'video', scale: 1.2 },
+      { src: 'assets/easter-egg-3.webp', width: 348, height: 320, kind: 'image' },
+    ];
+    const egg = document.createElement('div');
+    egg.className = 'easter-egg';
+    egg.setAttribute('aria-hidden', 'true');
+    const video = document.createElement('video');
+    video.muted = true;
+    video.defaultMuted = true;
+    video.loop = true;
+    video.playsInline = true;
+    video.preload = 'none';
+    const image = document.createElement('img');
+    image.alt = '';
+    image.decoding = 'async';
+    image.style.display = 'none';
+    egg.append(video, image);
+    document.body.appendChild(egg);
+
+    let showTimer = 0;
+    let hideTimer = 0;
+    let loaded = '';
+    let lastClip = -1;
+
+    const wait = () => 4000 + Math.random() * 5000;
+
+    const pickClip = () => {
+      const choices = clips.map((_, index) => index).filter(index => index !== lastClip);
+      const index = choices[Math.floor(Math.random() * choices.length)];
+      lastClip = index;
+      return clips[index];
+    };
+
+    const hide = () => {
+      egg.classList.remove('show');
+      video.pause();
+    };
+
+    const schedule = (delay) => {
+      window.clearTimeout(showTimer);
+      showTimer = window.setTimeout(show, delay);
+    };
+
+    const show = () => {
+      if (document.hidden) {
+        schedule(wait());
+        return;
+      }
+      const clip = pickClip();
+      const isImage = clip.kind === 'image';
+      video.style.display = isImage ? 'none' : 'block';
+      image.style.display = isImage ? 'block' : 'none';
+      if (isImage) {
+        video.pause();
+        if (image.getAttribute('src') !== clip.src) image.src = clip.src;
+      } else if (loaded !== clip.src) {
+        loaded = clip.src;
+        video.src = clip.src;
+      }
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      const aspect = clip.width / clip.height;
+      const base = aspect >= 1
+        ? Math.min(190, Math.max(112, vw * 0.13))
+        : Math.min(128, Math.max(82, vw * 0.085));
+      const desired = base * (clip.scale || 1);
+      const width = Math.round(Math.min(desired, (vh * 0.34) * aspect));
+      const height = width / aspect;
+      const side = Math.random() < 0.5 ? 'left' : 'right';
+      const margin = Math.max(64, Math.min(120, vw * 0.08));
+      const jitter = Math.random() * Math.min(54, vw * 0.05);
+      const x = side === 'left' ? margin + jitter : vw - width - margin - jitter;
+      const top = Math.max(76, vh * 0.14);
+      const bottom = Math.max(top, vh - height - Math.max(48, vh * 0.06));
+      const y = top + Math.random() * (bottom - top);
+
+      egg.style.width = `${width}px`;
+      egg.style.setProperty('--egg-x', `${Math.round(x)}px`);
+      egg.style.setProperty('--egg-y', `${Math.round(y)}px`);
+      egg.style.setProperty('--egg-r', `${(Math.random() * 8 - 4).toFixed(1)}deg`);
+      egg.style.setProperty('--egg-o', (0.11 + Math.random() * 0.07).toFixed(2));
+
+      window.requestAnimationFrame(() => {
+        egg.classList.add('show');
+        if (!isImage) {
+          const played = video.play();
+          if (played && played.catch) played.catch(() => {});
+        }
+      });
+
+      hideTimer = window.setTimeout(() => {
+        hide();
+        schedule(wait());
+      }, 4500 + Math.random() * 3000);
+    };
+
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) {
+        window.clearTimeout(showTimer);
+        window.clearTimeout(hideTimer);
+        hide();
+      } else {
+        schedule(wait());
+      }
+    });
+
+    schedule(wait());
+  }
+
+  startEasterEgg();
 })();

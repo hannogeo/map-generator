@@ -369,6 +369,28 @@ impl<'a> Filters<'a> {
         &self.settings.provider
     }
 
+    /// Whether `pano` passes the "Find by author" filter. Applies to official
+    /// and unofficial coverage alike: official Google copyright still names
+    /// Google, so an included/excluded author must match it too.
+    fn author_matches(&self, pano: &Pano) -> bool {
+        if self.settings.reject_unofficial || !self.settings.find_by_author.enabled {
+            return true;
+        }
+        let author = pano
+            .copyright
+            .as_deref()
+            .and_then(|value| value.split('©').nth(1))
+            .map(str::trim)
+            .unwrap_or_default();
+        let wanted = self.settings.find_by_author.author.trim().to_lowercase();
+        let matched = author.to_lowercase().contains(&wanted);
+        match self.settings.find_by_author.filter_type.as_str() {
+            "exclude" => !matched,
+            "include" => matched,
+            _ => true,
+        }
+    }
+
     /// Generation gate that `is_pano_good` applies when the timeline is not
     /// being walked. `None` means the filter is inactive for this provider.
     fn generation_allows(&self, pano: &Pano) -> Option<bool> {
@@ -538,24 +560,8 @@ impl<'a> Filters<'a> {
             }
         }
 
-        if !self.settings.reject_unofficial && self.settings.find_by_author.enabled {
-            let author = res
-                .copyright
-                .as_deref()
-                .and_then(|value| value.split('©').nth(1))
-                .map(|value| value.trim().to_string())
-                .unwrap_or_default();
-            let author_match = author
-                .to_lowercase()
-                .contains(&self.settings.find_by_author.author.to_lowercase());
-            let official_author = author.contains("Google");
-            if !(!self.settings.reject_official && official_author) {
-                match self.settings.find_by_author.filter_type.as_str() {
-                    "exclude" if author_match => return,
-                    "include" if !author_match => return,
-                    _ => {}
-                }
-            }
+        if !self.author_matches(&res) {
+            return;
         }
 
         if self.settings.reject_official {
@@ -771,6 +777,9 @@ impl<'a> Filters<'a> {
 
     /// Reference `isPanoGood`.
     pub async fn is_pano_good(&self, pano: &Pano, found: &[LatLng]) -> bool {
+        if !self.author_matches(pano) {
+            return false;
+        }
         if self.settings.reject_unofficial && !self.settings.reject_official {
             if !is_official(&pano.pano_id, self.provider()) {
                 return false;
@@ -1522,6 +1531,44 @@ mod tests {
         };
         assert_eq!(filters.generation_allows(&old), None);
         assert!(filters.capture_matches(&old).await);
+    }
+
+    #[test]
+    fn author_filter_checks_official_and_unofficial_authors() {
+        let providers = Providers::new();
+        let rings = ghana_rings();
+        let make = |filter_type: &str, author: &str| {
+            let mut settings = Settings::default();
+            settings.reject_unofficial = false;
+            settings.reject_official = false;
+            settings.find_by_author.enabled = true;
+            settings.find_by_author.filter_type = filter_type.into();
+            settings.find_by_author.author = author.into();
+            settings
+        };
+        let official = Pano {
+            copyright: Some("© 2026 Google".into()),
+            ..Default::default()
+        };
+        let unofficial = Pano {
+            copyright: Some("© Brian Meise".into()),
+            ..Default::default()
+        };
+
+        let include_brian = make("include", "brian");
+        let filters = Filters::new(&include_brian, &providers, &rings);
+        assert!(!filters.author_matches(&official));
+        assert!(filters.author_matches(&unofficial));
+
+        let include_google = make("include", "google");
+        let filters = Filters::new(&include_google, &providers, &rings);
+        assert!(filters.author_matches(&official));
+        assert!(!filters.author_matches(&unofficial));
+
+        let exclude_google = make("exclude", "Google");
+        let filters = Filters::new(&exclude_google, &providers, &rings);
+        assert!(!filters.author_matches(&official));
+        assert!(filters.author_matches(&unofficial));
     }
 
     #[test]
